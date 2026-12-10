@@ -28,10 +28,13 @@ import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
+open class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
     override val id = "aniworld"
     override val name = "AniWorld"
     override val priority = 10
+
+    protected open val base = BASE
+    protected open val section = "anime"
 
     private val slugCache = ConcurrentHashMap<Long, String>()
     private val structureCache = ConcurrentHashMap<String, List<SeasonCount>>()
@@ -59,7 +62,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
         var hosters = mutableListOf<AniWorldParser.Hoster>()
         var matchedHtml: String? = null
         for (pageSeason in pageSeasons) {
-            val html = fetch("$BASE/anime/$slug/staffel-$pageSeason/episode-$episode", ctx) ?: continue
+            val html = fetch("$base/$section/$slug/staffel-$pageSeason/episode-$episode", ctx) ?: continue
             val parsed = AniWorldParser.parseHosters(html)
             if (parsed.isNotEmpty()) {
                 hosters = parsed.toMutableList()
@@ -72,7 +75,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
             val mapped = mapAbsoluteEpisode(slug, absoluteEpisode, ctx)
             if (mapped != null) {
                 val html = fetch(
-                    "$BASE/anime/$slug/staffel-${mapped.first}/episode-${mapped.second}",
+                    "$base/$section/$slug/staffel-${mapped.first}/episode-${mapped.second}",
                     ctx,
                 )
                 if (html != null) {
@@ -150,7 +153,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
                 return entry.seasons
             }
         }
-        val seriesHtml = fetch("$BASE/anime/$slug", ctx) ?: return emptyList()
+        val seriesHtml = fetch("$base/$section/$slug", ctx) ?: return emptyList()
         val seasons = AniWorldParser.seasonNumbers(seriesHtml)
         if (seasons.isEmpty()) return emptyList()
 
@@ -159,7 +162,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
             seasons.map { season ->
                 async(Dispatchers.IO) {
                     gate.withPermit {
-                        val html = fetch("$BASE/anime/$slug/staffel-$season", ctx) ?: return@withPermit null
+                        val html = fetch("$base/$section/$slug/staffel-$season", ctx) ?: return@withPermit null
                         val maxEpisode = AniWorldParser.episodeNumbers(html, season).maxOrNull()
                         if (maxEpisode == null) null else SeasonCount(season, maxEpisode)
                     }
@@ -194,7 +197,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
 
         for (title in titles) {
             val text = runCatching {
-                ctx.http.get("$BASE/api/search/suggest?term=" + URLEncoder.encode(title, Charsets.UTF_8)) {
+                ctx.http.get("$base/api/search/suggest?term=" + URLEncoder.encode(title, Charsets.UTF_8)) {
                     header(HttpHeaders.UserAgent, UA)
                     header(HttpHeaders.Accept, "application/json")
                 }.bodyAsText()
@@ -206,7 +209,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
                     val obj = el.obj() ?: return@mapNotNull null
                     val name = obj["name"]?.str() ?: return@mapNotNull null
                     val url = obj["url"]?.str() ?: return@mapNotNull null
-                    name to url.substringAfter("/anime/", url).trim('/')
+                    name to url.substringAfter("/$section/", url).trim('/')
                 }
             }.onFailure { AppLog.w("aniworld", "Invalid search response for \"$title\"", it) }
                 .getOrDefault(emptyList())
@@ -228,7 +231,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
     }
 
     private suspend fun resolveRedirect(target: String, ctx: SourceContext): String? = withContext(Dispatchers.IO) {
-        var current = if (target.startsWith("http")) target else BASE + target
+        var current = if (target.startsWith("http")) target else base + target
         runCatching {
             repeat(6) {
                 val connection = java.net.URL(current).openConnection() as java.net.HttpURLConnection
@@ -272,7 +275,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
             header(HttpHeaders.UserAgent, UA)
             header(HttpHeaders.Accept, "text/html,application/xhtml+xml")
         }.bodyAsText()
-    }.onFailure { AppLog.w("aniworld", "Page fetch failed: ${url.removePrefix(BASE)}", it) }
+    }.onFailure { AppLog.w("aniworld", "Page fetch failed: ${url.removePrefix(base)}", it) }
         .getOrNull()
 
     private fun normalize(value: String): String =

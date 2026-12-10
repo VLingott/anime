@@ -325,8 +325,10 @@ internal fun parseStreamVariants(text: String): List<PlayerResolution> {
     for (line in text.lineSequence()) {
         if (!line.startsWith("#EXT-X-STREAM-INF:")) continue
         val bandwidth = streamInfBandwidth.find(line)?.groupValues?.get(1) ?: continue
-        val height = streamInfHeight.find(line)?.groupValues?.get(1) ?: continue
-        out[bandwidth] = PlayerResolution(bandwidth, height + "p")
+        val height = streamInfHeight.find(line)?.groupValues?.get(1)
+        val label = height?.let { it + "p" }
+            ?: ((bandwidth.toLongOrNull() ?: 0L) / 1000).toString() + " kbps"
+        out[bandwidth] = PlayerResolution(bandwidth, label)
     }
     return out.values.toList()
 }

@@ -55,6 +55,7 @@ class ProviderHealth(private val file: File? = null) {
         save()
     }
 
+    @Synchronized
     private fun save() {
         val f = file ?: return
         runCatching {

@@ -11,6 +11,7 @@ import dev.anime.source.play.AnimeSugeProvider
 import dev.anime.source.play.AnimeToastProvider
 import dev.anime.source.play.AniWorldProvider
 import dev.anime.source.play.AniZoneProvider
+import dev.anime.source.play.SerienstreamProvider
 import dev.anime.source.play.HanimeProvider
 import dev.anime.source.play.PlaybackProvider
 import dev.anime.source.play.ReAnimeProvider
@@ -62,6 +63,7 @@ class PlaybackService(
     private val providers: List<PlaybackProvider> =
         listOf(
             AniWorldProvider(cacheDir),
+            SerienstreamProvider(),
             ReAnimeProvider(),
             HanimeProvider(),
             AllAnimeProvider(cacheDir),
