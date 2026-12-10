@@ -661,6 +661,43 @@ private data class RecentEntry(
     val fullyWatched: Boolean,
 )
 
+/** Builds home rows. Series metadata is only read on IO ([withCachedDetail]); the sync pass is cheap. */
+private fun buildRecentEntries(
+    deps: Deps,
+    recents: List<RecentSeries>,
+    sort: HomeSort,
+    titleLanguage: TitleLanguage,
+    withCachedDetail: Boolean,
+): List<RecentEntry> = recents.map { recent ->
+    val cachedView = if (withCachedDetail) deps.core.series.peek(recent.id) else null
+    val detail = cachedView?.detail
+    val seasons = cachedView?.seasons
+    val title = recentTitle(recent, titleLanguage, detail)
+    val fraction = deps.progress.fraction(recent.id, recent.season, recent.episode)
+        ?: recent.positionMs.toFloat().div(recent.durationMs.toFloat()).takeIf { recent.durationMs > 0 }
+    val total = seasons?.sumOf { (_, episodes) -> episodes.count { it.number != null } } ?: 0
+    val watched = recent.absoluteEpisode
+        ?: seasons?.let { absoluteEpisodeIndex(it, recent.season, recent.episode) }
+    val fullyWatched = total > 0 && watched == total && (fraction ?: 0f) >= 0.95f
+    val newEpisodes = total > 0 && watched != null && total > watched
+    RecentEntry(
+        recent = recent,
+        title = title,
+        score = recent.score ?: detail?.averageScore,
+        newEpisodes = newEpisodes,
+        fullyWatched = fullyWatched,
+    )
+}.sortedWith(
+    when (sort) {
+        HomeSort.RECENT -> compareBy<RecentEntry> { it.fullyWatched }
+            .thenByDescending { it.recent.updatedAt }
+        HomeSort.TITLE -> compareBy<RecentEntry> { it.fullyWatched }
+            .thenBy { it.title.lowercase() }
+        HomeSort.RATING -> compareBy<RecentEntry> { it.fullyWatched }
+            .thenByDescending { it.score ?: -1.0 }
+    },
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HomeScreen(
@@ -718,36 +755,16 @@ private fun HomeScreen(
         if (changed) localTick += 1
     }
 
-    val items = remember(recents, sort, titleLanguage, localTick) {
-        recents.map { recent ->
-            val cachedView = deps.core.series.peek(recent.id)
-            val detail = cachedView?.detail
-            val seasons = cachedView?.seasons
-            val title = recentTitle(recent, titleLanguage, detail)
-            val fraction = deps.progress.fraction(recent.id, recent.season, recent.episode)
-                ?: recent.positionMs.toFloat().div(recent.durationMs.toFloat()).takeIf { recent.durationMs > 0 }
-            val total = seasons?.sumOf { (_, episodes) -> episodes.count { it.number != null } } ?: 0
-            val watched = recent.absoluteEpisode
-                ?: seasons?.let { absoluteEpisodeIndex(it, recent.season, recent.episode) }
-            val fullyWatched = total > 0 && watched == total && (fraction ?: 0f) >= 0.95f
-            val newEpisodes = total > 0 && watched != null && total > watched
-            RecentEntry(
-                recent = recent,
-                title = title,
-                score = recent.score ?: detail?.averageScore,
-                newEpisodes = newEpisodes,
-                fullyWatched = fullyWatched,
-            )
-        }.sortedWith(
-            when (sort) {
-                HomeSort.RECENT -> compareBy<RecentEntry> { it.fullyWatched }
-                    .thenByDescending { it.recent.updatedAt }
-                HomeSort.TITLE -> compareBy<RecentEntry> { it.fullyWatched }
-                    .thenBy { it.title.lowercase() }
-                HomeSort.RATING -> compareBy<RecentEntry> { it.fullyWatched }
-                    .thenByDescending { it.score ?: -1.0 }
-            },
-        )
+    var enriched by remember(recents, sort, titleLanguage, localTick) {
+        mutableStateOf<List<RecentEntry>?>(null)
+    }
+    val items = enriched ?: remember(recents, sort, titleLanguage) {
+        buildRecentEntries(deps, recents, sort, titleLanguage, withCachedDetail = false)
+    }
+    LaunchedEffect(recents, sort, titleLanguage, localTick) {
+        enriched = withContext(Dispatchers.IO) {
+            buildRecentEntries(deps, recents, sort, titleLanguage, withCachedDetail = true)
+        }
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black).statusBarsPadding()) {
@@ -809,10 +826,7 @@ private fun HomeScreen(
                 items(items, key = { it.recent.id }) { entry ->
                     RecentRow(
                         deps = deps,
-                        recent = entry.recent,
-                        titleLanguage = titleLanguage,
-                        newEpisodes = entry.newEpisodes,
-                        fullyWatched = entry.fullyWatched,
+                        entry = entry,
                         onResume = onResume,
                         onLongPress = { pendingRemoval = entry.recent },
                     )
@@ -1051,16 +1065,13 @@ private fun HomeSortButton(current: HomeSort, onSelect: (HomeSort) -> Unit) {
 @Composable
 private fun RecentRow(
     deps: Deps,
-    recent: RecentSeries,
-    titleLanguage: TitleLanguage,
-    newEpisodes: Boolean,
-    fullyWatched: Boolean,
+    entry: RecentEntry,
     onResume: (RecentSeries) -> Unit,
     onLongPress: () -> Unit,
 ) {
-    val cachedDetail = remember(recent.id) { deps.core.series.peek(recent.id)?.detail }
-    val displayRecentTitle = recentTitle(recent, titleLanguage, cachedDetail)
-    val displayScore = recent.score ?: cachedDetail?.averageScore
+    val recent = entry.recent
+    val displayRecentTitle = entry.title
+    val displayScore = entry.score
     val fraction = deps.progress.fraction(recent.id, recent.season, recent.episode)
         ?: recent.positionMs.toFloat().div(recent.durationMs.toFloat()).takeIf { recent.durationMs > 0 }
 
@@ -1114,7 +1125,7 @@ private fun RecentRow(
                     color = Color(0xFF9B9B96),
                     fontSize = 12.sp,
                 )
-                if (newEpisodes && !fullyWatched) {
+                if (entry.newEpisodes && !entry.fullyWatched) {
                     Text(
                         "NEW",
                         color = Color(0xFF0A0A0A),
@@ -1174,11 +1185,10 @@ private fun SearchScreen(
         page = pageNumber,
     )
 
-    val seeded = remember { deps.core.aniList.peekPage1(filterFor(1)) }
-    var hits by remember { mutableStateOf<List<SearchHit>>(seeded.orEmpty()) }
-    var loading by remember { mutableStateOf(seeded == null) }
+    var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
     var showSkeleton by remember { mutableStateOf(false) }
-    var loadedFilters by remember { mutableStateOf(if (seeded != null) filters else null) }
+    var loadedFilters by remember { mutableStateOf<SearchFilters?>(null) }
     var loadingMore by remember { mutableStateOf(false) }
     var endReached by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(1) }
@@ -1226,7 +1236,21 @@ private fun SearchScreen(
         }.onFailure { AppLog.w("search", "Search request failed", it) }.getOrDefault(emptyList())
     }
 
+    // Show page-1 disk cache instantly; the search effect below still refreshes it.
+    LaunchedEffect(Unit) {
+        val cached = withContext(Dispatchers.IO) {
+            runCatching { deps.core.aniList.peekPage1(filterFor(1)) }.getOrNull()
+        }
+        if (!cached.isNullOrEmpty() && hits.isEmpty()) {
+            hits = cached
+            loadedFilters = filters.copy(showFilters = false)
+            endReached = cached.size < 30
+            showSkeleton = false
+        }
+    }
+
     LaunchedEffect(filters.copy(showFilters = false), includeAdult) {
+        val requestFilters = filters.copy(showFilters = false)
         loading = true
         showSkeleton = false
         loadingMore = false
@@ -1243,11 +1267,17 @@ private fun SearchScreen(
         loading = false
         showSkeleton = false
         result.onSuccess { next ->
-            hits = next
-            endReached = next.size < 30
-            page = 2
-            loadedFilters = filters
-            runCatching { listState.scrollToItem(0) }
+            if (next.isEmpty() && hits.isNotEmpty() && loadedFilters == requestFilters) {
+                // Refresh failed against a warm cache: keep the cached page.
+                page = 2
+                endReached = hits.size < 30
+            } else {
+                hits = next
+                loadedFilters = requestFilters
+                endReached = next.size < 30
+                page = 2
+                runCatching { listState.scrollToItem(0) }
+            }
         }.onFailure { failure ->
             if (hits.isEmpty()) error = failure.message ?: "search failed"
         }
@@ -2642,8 +2672,34 @@ private fun buildResolutionOptions(
             }
         }
     }
-    return out.values.toList()
+    return orderResolutionOptions(out.values.toList())
 }
+
+private val qualityHeightPattern = Regex("""(?<!\d)(\d{3,4})[pi]\b""", RegexOption.IGNORE_CASE)
+private val qualityDimensionPattern = Regex("""(?<!\d)\d{3,4}x(\d{3,4})\b""", RegexOption.IGNORE_CASE)
+private val qualityBitratePattern = Regex("""(\d+)\s*kbps""", RegexOption.IGNORE_CASE)
+
+/** Auto first, then known heights high to low, then bitrate-labelled streams. */
+private fun orderResolutionOptions(options: List<PlayerResolutionOption>): List<PlayerResolutionOption> {
+    val auto = options.filter { it.id == "auto" || it.label.equals("Auto", true) }
+    val rest = options.filterNot { it.id == "auto" || it.label.equals("Auto", true) }
+    return auto + rest.sortedWith(
+        compareByDescending<PlayerResolutionOption> { qualityHeight(it.label) ?: -1 }
+            .thenByDescending { qualityBitrate(it.label) }
+            .thenBy { it.label.lowercase() },
+    )
+}
+
+private fun qualityHeight(label: String): Int? {
+    val lower = label.lowercase()
+    if (lower.contains("8k") || lower.contains("4320")) return 4320
+    if (lower.contains("4k") || lower.contains("uhd") || lower.contains("2160")) return 2160
+    qualityHeightPattern.find(lower)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    return qualityDimensionPattern.find(lower)?.groupValues?.get(1)?.toIntOrNull()
+}
+
+private fun qualityBitrate(label: String): Long =
+    qualityBitratePattern.find(label)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
 
 private fun buildLanguages(sources: List<PlaySource>, index: Int, session: PlayerSession?): List<PlayerLanguage> {
     val out = LinkedHashMap<String, PlayerLanguage>()

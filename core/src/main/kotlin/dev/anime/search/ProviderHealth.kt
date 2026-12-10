@@ -5,6 +5,9 @@ import dev.anime.store.Jsonx
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Serializable
 data class ProviderStat(
@@ -19,6 +22,7 @@ data class ProviderStat(
 /** Persisted per-provider playback health; providers are ordered by success rate then speed. */
 class ProviderHealth(private val file: File? = null) {
     private val stats = ConcurrentHashMap<String, ProviderStat>()
+    private val savePending = AtomicBoolean(false)
 
     init {
         file?.takeIf { it.isFile }?.let { f ->
@@ -52,7 +56,21 @@ class ProviderHealth(private val file: File? = null) {
         s.avgMs = if (s.avgMs == 0L) ms else (s.avgMs * 0.7 + ms * 0.3).toLong()
         s.lastError = error
         s.lastAt = System.currentTimeMillis()
-        save()
+        scheduleSave()
+    }
+
+    /** One debounced write per resolve burst instead of one per provider. */
+    private fun scheduleSave() {
+        if (file == null) return
+        if (!savePending.compareAndSet(false, true)) return
+        SAVE_EXECUTOR.schedule(
+            {
+                savePending.set(false)
+                save()
+            },
+            SAVE_DELAY_MS,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     @Synchronized
@@ -61,6 +79,13 @@ class ProviderHealth(private val file: File? = null) {
         runCatching {
             f.parentFile?.mkdirs()
             f.writeText(Jsonx.encodeToString(stats.values.toList()))
+        }
+    }
+
+    private companion object {
+        private const val SAVE_DELAY_MS = 300L
+        private val SAVE_EXECUTOR = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "provider-health-save").apply { isDaemon = true }
         }
     }
 }

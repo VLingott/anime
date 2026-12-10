@@ -3,13 +3,16 @@ package dev.anime.cache
 import dev.anime.util.AppLog
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 private val HEX = "0123456789abcdef".toCharArray()
 private val SHA1 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-1") }
+private const val TOUCH_INTERVAL_MS = 60_000L
 
 class DiskCache(private val dir: File, private val maxBytes: Long) {
     /** Approximate on-disk total, scanned lazily; avoids a directory walk on every write. */
     private var totalBytes: Long? = null
+    private val touchAt = ConcurrentHashMap<String, Long>()
 
     init {
         runCatching { dir.mkdirs() }
@@ -22,8 +25,19 @@ class DiskCache(private val dir: File, private val maxBytes: Long) {
         val text = runCatching { file.readText() }
             .onFailure { AppLog.w("cache", "Could not read cache entry ${file.name}", it) }
             .getOrNull() ?: return null
-        runCatching { file.setLastModified(System.currentTimeMillis()) }
+        touch(file)
         return text
+    }
+
+    /** Keep access-order recency for trimming, but avoid one utimes syscall per hot read. */
+    private fun touch(file: File) {
+        val now = System.currentTimeMillis()
+        val key = file.name
+        val previous = touchAt[key]
+        if (previous != null && now - previous < TOUCH_INTERVAL_MS) return
+        if (touchAt.size > 512) touchAt.clear()
+        touchAt[key] = now
+        runCatching { file.setLastModified(now) }
     }
 
     @Synchronized

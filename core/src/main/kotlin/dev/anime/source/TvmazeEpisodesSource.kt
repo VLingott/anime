@@ -21,6 +21,7 @@ import java.net.URLEncoder
 import kotlin.math.abs
 
 private const val TVMAZE_SEARCH_PERMITS = 4
+private const val QUERY_BATCH = 4
 
 class TvmazeEpisodesSource : StreamSource {
     override val id = "tvmaze-episodes"
@@ -61,24 +62,31 @@ class TvmazeEpisodesSource : StreamSource {
         }
         if (queries.isEmpty()) return null
 
-        val perName = coroutineScope {
-            queries.map { q ->
-                async(Dispatchers.IO) { q to searchShows(q, ctx) }
-            }.awaitAll().filter { it.second.isNotEmpty() }
-        }
-        if (perName.isEmpty()) return null
-
         val candidates = LinkedHashMap<String, TvmazeCandidate>()
-        for ((query, shows) in perName) {
-            for (show in shows) {
-                val score = Shows.titleScore(show.name, query)
-                if (score <= 0) continue
-                val distance = seasonYear?.let { y -> show.year?.let { abs(it - y) } }
-                val next = TvmazeCandidate(show, score, distance)
-                val previous = candidates[show.id]
-                if (previous == null || next.betterThan(previous)) candidates[show.id] = next
+        var index = 0
+        while (index < queries.size) {
+            val batch = queries.subList(index, minOf(index + QUERY_BATCH, queries.size))
+            index += batch.size
+            val perName = coroutineScope {
+                batch.map { q ->
+                    async(Dispatchers.IO) { q to searchShows(q, ctx) }
+                }.awaitAll().filter { it.second.isNotEmpty() }
             }
+            for ((query, shows) in perName) {
+                for (show in shows) {
+                    val score = Shows.titleScore(show.name, query)
+                    if (score <= 0) continue
+                    val distance = seasonYear?.let { y -> show.year?.let { abs(it - y) } }
+                    val next = TvmazeCandidate(show, score, distance)
+                    val previous = candidates[show.id]
+                    if (previous == null || next.betterThan(previous)) candidates[show.id] = next
+                }
+            }
+            // An exact anime title in the right year cannot be beaten by any later variant.
+            if (candidates.values.any { it.confident(seasonYear) }) break
         }
+        if (candidates.isEmpty()) return null
+
         val acceptable = candidates.values.filter { Shows.acceptable(it.score, it.yearDistance) }
         val ordered = acceptable.sortedWith(
             compareByDescending<TvmazeCandidate> { it.show.anime }
@@ -87,6 +95,9 @@ class TvmazeEpisodesSource : StreamSource {
         )
         return ordered.firstOrNull()?.show
     }
+
+    private fun TvmazeCandidate.confident(seasonYear: Int?): Boolean =
+        score == 4 && show.anime && (seasonYear == null || yearDistance == 0)
 
     private fun TvmazeCandidate.betterThan(other: TvmazeCandidate): Boolean {
         if (score != other.score) return score > other.score

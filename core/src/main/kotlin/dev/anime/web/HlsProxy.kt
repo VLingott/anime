@@ -4,6 +4,7 @@ import dev.anime.source.SourceContext
 import dev.anime.util.AppLog
 import dev.anime.source.play.AllAnimeProvider
 import dev.anime.source.play.FlixCloud
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
@@ -22,6 +23,16 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
+private val HEX = "0123456789abcdef".toCharArray()
+private val SHA1 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-1") }
+private val URI_ATTR = Regex("""URI="([^"]*)"""")
+private val ENC_DEC_URL = Regex("""[?&]url=([^&]+)""")
+
+private const val PLAYLIST_TIMEOUT_MS = 20_000L
+private const val SEGMENT_TIMEOUT_MS = 25_000L
+private const val MASTER_PLAYLIST_TTL_MS = 60_000L
+private const val MEDIA_PLAYLIST_TTL_MS = 1_500L
+
 class HlsProxy(
     private val ctx: SourceContext,
     dir: String = "data/hls-cache",
@@ -34,6 +45,8 @@ class HlsProxy(
         data class FileData(val file: File, val contentType: String) : Result
     }
 
+    private data class PlaylistEntry(val text: String, val at: Long, val ttlMs: Long)
+
     private val root = File(dir).apply { mkdirs() }
     private val gate = Semaphore(8)
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<File?>>()
@@ -41,15 +54,27 @@ class HlsProxy(
     /** Subtitle rendition playlists, which may lack an .m3u8 suffix. */
     private val forcedPlaylists: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    private val playlistCache = object : LinkedHashMap<String, PlaylistEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlaylistEntry>?) = size > 64
+    }
+    private val playlistInFlight = ConcurrentHashMap<String, CompletableDeferred<Result?>>()
+
     @Volatile private var total = 0L
     @Volatile private var entries = 0
+    @Volatile private var scanned = false
 
-    init {
-        val files = root.listFiles() ?: emptyArray()
-        files.filter { !it.name.endsWith(".bin") }.forEach { it.delete() }
-        val cached = files.filter { it.name.endsWith(".bin") }
-        entries = cached.size
-        total = cached.sumOf { it.length() }
+    /** Deferred from construction so app startup does not stat or delete the whole segment cache. */
+    private fun ensureScanned() {
+        if (scanned) return
+        synchronized(this) {
+            if (scanned) return
+            val files = root.listFiles() ?: emptyArray()
+            files.filter { !it.name.endsWith(".bin") }.forEach { it.delete() }
+            val cached = files.filter { it.name.endsWith(".bin") }
+            entries = cached.size
+            total = cached.sumOf { it.length() }
+            scanned = true
+        }
     }
 
     suspend fun openLink(dataLink: String): Result? {
@@ -82,6 +107,7 @@ class HlsProxy(
     }
 
     suspend fun handleFile(rawUrl: String): Result? {
+        ensureScanned()
         val url = resolveTarget(rawUrl) ?: return null
         if (isPlaylistPath(url) || url in forcedPlaylists) {
             return handle(url)
@@ -92,25 +118,58 @@ class HlsProxy(
     }
 
     suspend fun handle(rawUrl: String): Result? {
+        ensureScanned()
         val url = resolveTarget(rawUrl) ?: return null
 
-        if (isPlaylistPath(url) || url in forcedPlaylists) {
-            val text = withTimeoutOrNull(20_000) {
-                ctx.http.get(url) {
-                    header(HttpHeaders.UserAgent, UA)
-                    header(HttpHeaders.Accept, "*/*")
-                    val (origin, referer) = headersFor(url)
-                    header(HttpHeaders.Origin, origin)
-                    header(HttpHeaders.Referrer, referer)
-                }.bodyAsText()
-            } ?: return null
-            if (!text.trimStart().startsWith("#EXTM3U")) return null
-            return Result.Playlist(rewritePlaylist(text, effectiveBase(url)))
-        }
+        if (isPlaylistPath(url) || url in forcedPlaylists) return playlist(url)
 
         val file = cachedFile(url) ?: return null
         val contentType = if (isKeyPath(url)) "application/octet-stream" else "video/mp2t"
         return Result.FileData(file, contentType)
+    }
+
+    private suspend fun playlist(url: String): Result.Playlist? {
+        val now = System.currentTimeMillis()
+        synchronized(playlistCache) { playlistCache[url] }?.let { entry ->
+            if (now - entry.at < entry.ttlMs) return Result.Playlist(entry.text)
+        }
+
+        val mine = CompletableDeferred<Result?>()
+        playlistInFlight.putIfAbsent(url, mine)?.let { return it.await() as? Result.Playlist }
+
+        var result: Result.Playlist? = null
+        try {
+            result = fetchPlaylist(url)
+            if (result != null) {
+                val ttl = if (result.text.contains("#EXT-X-STREAM-INF")) {
+                    MASTER_PLAYLIST_TTL_MS
+                } else {
+                    MEDIA_PLAYLIST_TTL_MS
+                }
+                synchronized(playlistCache) {
+                    playlistCache[url] = PlaylistEntry(result.text, System.currentTimeMillis(), ttl)
+                }
+            }
+            return result
+        } finally {
+            playlistInFlight.remove(url)
+            mine.complete(result)
+        }
+    }
+
+    private suspend fun fetchPlaylist(url: String): Result.Playlist? {
+        val text = withTimeoutOrNull(PLAYLIST_TIMEOUT_MS) {
+            ctx.http.get(url) {
+                timeout { requestTimeoutMillis = PLAYLIST_TIMEOUT_MS + 2_000 }
+                header(HttpHeaders.UserAgent, UA)
+                header(HttpHeaders.Accept, "*/*")
+                val (origin, referer) = headersFor(url)
+                header(HttpHeaders.Origin, origin)
+                header(HttpHeaders.Referrer, referer)
+            }.bodyAsText()
+        } ?: return null
+        if (!text.trimStart().startsWith("#EXTM3U")) return null
+        return Result.Playlist(rewritePlaylist(text, effectiveBase(url)))
     }
 
     /** Origin/referer per upstream host; some CDNs time out or stub out others. */
@@ -169,19 +228,18 @@ class HlsProxy(
     private fun effectiveBase(url: String): String {
         if (!url.contains("enc-dec.app")) return url
         val decoded = runCatching { URLDecoder.decode(url, Charsets.UTF_8) }.getOrNull() ?: return url
-        val m = Regex("""[?&]url=([^&]+)""").find(decoded) ?: return url
+        val m = ENC_DEC_URL.find(decoded) ?: return url
         return runCatching { URLDecoder.decode(m.groupValues[1], Charsets.UTF_8) }.getOrDefault(url)
     }
 
     private fun rewritePlaylist(text: String, base: String): String {
-        val uriAttr = Regex("""URI="([^"]*)"""")
         return text.lineSequence().joinToString("\n") { line ->
             val t = line.trim()
             when {
                 t.startsWith("#EXT-X-KEY") || t.startsWith("#EXT-X-MEDIA") || t.startsWith("#EXT-X-MAP") -> {
                     val subtitleRendition = t.startsWith("#EXT-X-MEDIA") &&
                         t.contains("TYPE=SUBTITLES", ignoreCase = true)
-                    uriAttr.replace(line) { m ->
+                    URI_ATTR.replace(line) { m ->
                         val abs = resolve(base, m.groupValues[1])
                         if (subtitleRendition) forcedPlaylists.add(abs)
                         "URI=\"" + proxyPath(abs) + "\""
@@ -237,9 +295,10 @@ class HlsProxy(
     private suspend fun fetchToFile(url: String, file: File): File? {
         val temp = File(file.parentFile, file.name + ".part")
         val decoded = File(file.parentFile, file.name + ".decoded")
-        val downloaded = withTimeoutOrNull(25_000) {
+        val downloaded = withTimeoutOrNull(SEGMENT_TIMEOUT_MS) {
             gate.withPermit {
                 ctx.http.prepareGet(url) {
+                    timeout { requestTimeoutMillis = SEGMENT_TIMEOUT_MS + 2_000 }
                     header(HttpHeaders.UserAgent, UA)
                     header(HttpHeaders.Accept, "*/*")
                     val (origin, referer) = headersFor(url)
@@ -340,8 +399,14 @@ class HlsProxy(
     }
 
     private fun sha1(s: String): String {
-        val md = MessageDigest.getInstance("SHA-1")
-        return md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
+        val digest = SHA1.get().apply { reset() }.digest(s.toByteArray())
+        val chars = CharArray(digest.size * 2)
+        digest.forEachIndexed { index, byte ->
+            val b = byte.toInt() and 0xFF
+            chars[index * 2] = HEX[b ushr 4]
+            chars[index * 2 + 1] = HEX[b and 0x0F]
+        }
+        return String(chars, 0, 32)
     }
 
     private companion object {

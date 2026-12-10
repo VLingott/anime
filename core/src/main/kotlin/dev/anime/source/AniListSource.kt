@@ -198,7 +198,10 @@ class AniListSource(cacheDir: java.io.File? = null) : SourceAdapter {
         val visible = filterAdultHits(hits, filter.includeAdult)
         if (cacheKey != null) {
             searchCache.put(cacheKey, visible)
-            disk?.write(cacheKey, cacheJson.encodeToString(visible))
+            // Skip persisting empty results and single-character keystroke prefixes; memory cache still serves them.
+            if (visible.isNotEmpty() && (filter.search.isBlank() || filter.search.trim().length >= 2)) {
+                disk?.write(cacheKey, cacheJson.encodeToString(visible))
+            }
         }
         return visible
     }
