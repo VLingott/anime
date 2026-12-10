@@ -31,11 +31,10 @@ class ReAnimeProvider : PlaybackProvider {
     ): List<PlaySource> {
         if (episode < 1) return emptyList()
         val slug = slugFor(detail, ctx)
-        val referer = slug?.let { "https://reanime.to/watch/$it?ep=$episode" }
-            ?: "https://reanime.to/"
+        val referer = slug?.let { "$BASE/watch/$it?ep=$episode" } ?: "$BASE/"
 
         val flixText = runCatching {
-            ctx.http.get("https://reanime.to/api/flix/${detail.id}/$episode") {
+            ctx.http.get("$BASE/api/flix/${detail.id}/$episode") {
                 header(HttpHeaders.UserAgent, UA)
                 header(HttpHeaders.Accept, "application/json")
                 header(HttpHeaders.Referrer, referer)
@@ -107,10 +106,10 @@ class ReAnimeProvider : PlaybackProvider {
             ?: detail.title?.english?.takeIf { it.isNotBlank() }
             ?: return null
         val text = runCatching {
-            ctx.http.get("https://reanime.to/api/v1/search?q=" + URLEncoder.encode(title.take(80), Charsets.UTF_8)) {
+            ctx.http.get("$BASE/api/v1/search?q=" + URLEncoder.encode(title.take(80), Charsets.UTF_8)) {
                 header(HttpHeaders.UserAgent, UA)
                 header(HttpHeaders.Accept, "application/json")
-                header(HttpHeaders.Referrer, "https://reanime.to/search")
+                header(HttpHeaders.Referrer, "$BASE/search")
             }.bodyAsText()
         }.onFailure { AppLog.w("reanime", "Slug search failed for \"$title\"", it) }
             .getOrNull() ?: return null
@@ -127,6 +126,7 @@ class ReAnimeProvider : PlaybackProvider {
     private data class FlixServer(val dataType: String, val serverName: String, val dataLink: String)
 
     private companion object {
+        const val BASE = "https://reanime.cz"
         const val UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }

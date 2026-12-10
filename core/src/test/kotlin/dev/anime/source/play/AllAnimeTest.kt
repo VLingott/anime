@@ -170,9 +170,9 @@ class AllAnimeTest {
     @Test
     fun `config defaults come from the current constants`() {
         val cfg = AllAnimeProvider.Config()
-        assertEquals("182", cfg.buildId)
+        assertEquals("194", cfg.buildId)
         assertEquals("k7", cfg.episodeLane)
-        assertEquals(604_800_000L, cfg.epochBucketMs)
+        assertEquals(315_360_000_000L, cfg.epochBucketMs)
     }
 
 

@@ -12,25 +12,24 @@ private fun fixture(name: String): String =
 
 class AniWorldParserTest {
     @Test
-    fun parsesLanguageTargetsInPageOrder() {
-        val languages = AniWorldParser.parseLanguages(fixture("aniworld-episode.html"))
+    fun parsesHosterButtonsInPageOrder() {
+        val hosters = AniWorldParser.parseHosters(fixture("aniworld-episode.html"))
 
-        assertEquals(listOf(1, 2, 3), languages.keys.toList())
-        assertEquals(
-            listOf("/redirect/3780540", "/redirect/4116414", "/redirect/3948830", "/redirect/3413744"),
-            languages[1],
-        )
-        assertEquals(4, languages[2]?.size)
-        assertEquals(4, languages[3]?.size)
-        assertEquals("/redirect/2441802", languages[3]?.first())
+        assertEquals(3, hosters.size)
+        assertEquals("VOE", hosters[0].provider)
+        assertEquals(1, hosters[0].languageId)
+        assertEquals("/r?t=de-voe", hosters[0].playUrl)
+        assertEquals("Vidmoly", hosters[1].provider)
+        assertEquals("Englisch · Untertitel", hosters[2].languageLabel)
+        assertEquals(2, hosters[2].languageId)
     }
 
     @Test
     fun parsesGermanAndEnglishEpisodeTitles() {
         val titles = AniWorldParser.episodeTitles(fixture("aniworld-episode.html"))
 
-        assertEquals("Wo die Seelen ruhen", titles.german)
-        assertEquals("The Land Where Souls Rest", titles.english)
+        assertEquals("Das Ende der Reise", titles.german)
+        assertEquals("The Journey's End", titles.english)
     }
 
     @Test
@@ -52,11 +51,7 @@ class AniWorldParserTest {
     }
 
     @Test
-    fun decodesEntitiesAndDropsEpisodeSuffix() {
-        assertEquals(
-            "Tom & Jerry 'Special' \"x\" <y> A",
-            AniWorldParser.decodeEntities("Tom &amp; Jerry &#039;Special&#039; &quot;x&quot; &lt;y&gt; &#65;"),
-        )
+    fun dropsEpisodeSuffix() {
         assertEquals("Pilot", AniWorldParser.cleanEpisodeTitle("Pilot [Episode 12]"))
         assertNull(AniWorldParser.cleanEpisodeTitle("   "))
     }

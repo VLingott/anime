@@ -5,6 +5,8 @@ import dev.anime.model.PlayResponse
 import dev.anime.model.StreamResolution
 import dev.anime.source.SourceContext
 import dev.anime.source.play.AllAnimeProvider
+import dev.anime.source.play.AniHqProvider
+import dev.anime.source.play.AniKotoProvider
 import dev.anime.source.play.AniWorldProvider
 import dev.anime.source.play.HanimeProvider
 import dev.anime.source.play.PlaybackProvider
@@ -60,6 +62,8 @@ class PlaybackService(
             ReAnimeProvider(),
             HanimeProvider(),
             AllAnimeProvider(cacheDir),
+            AniKotoProvider(),
+            AniHqProvider(),
         ),
     val health: ProviderHealth = ProviderHealth(),
 ) {

@@ -1,24 +1,19 @@
 package dev.anime.source.play
 
-import dev.anime.model.DetailResult
 import dev.anime.cache.DiskCache
+import dev.anime.model.DetailResult
 import dev.anime.model.PlaySource
 import dev.anime.source.SourceContext
 import dev.anime.store.Jsonx
+import dev.anime.store.arr
+import dev.anime.store.obj
+import dev.anime.store.str
 import dev.anime.util.AppLog
 import dev.anime.util.stripSeasonMarkers
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import java.io.File
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -26,6 +21,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
@@ -39,7 +38,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
     private val structureDisk = cacheDir?.let { DiskCache(File(it, "aniworld-structure"), 1L * 1024 * 1024) }
     private val structureJson = Json { ignoreUnknownKeys = true }
 
-    private val jsRedirect = Regex("""window\.location\.href\s*=\s*'([^']+)'""")
+    private val jsRedirect = Regex("""window\.location\.href\s*=\s*['"]([^'"]+)['"]""")
 
     override suspend fun resolve(
         detail: DetailResult,
@@ -57,51 +56,57 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
             add(season.coerceAtLeast(1))
         }.toList()
 
-        var byLanguage = LinkedHashMap<Int, List<String>>()
+        var hosters = mutableListOf<AniWorldParser.Hoster>()
         var matchedHtml: String? = null
         for (pageSeason in pageSeasons) {
-            val html = fetch("$BASE/anime/stream/$slug/staffel-$pageSeason/episode-$episode", ctx) ?: continue
-            val parsed = AniWorldParser.parseLanguages(html)
+            val html = fetch("$BASE/anime/$slug/staffel-$pageSeason/episode-$episode", ctx) ?: continue
+            val parsed = AniWorldParser.parseHosters(html)
             if (parsed.isNotEmpty()) {
-                byLanguage = parsed
+                hosters = parsed.toMutableList()
                 matchedHtml = html
                 break
             }
         }
 
-        if (byLanguage.isEmpty() && absoluteEpisode != null) {
+        if (hosters.isEmpty() && absoluteEpisode != null) {
             val mapped = mapAbsoluteEpisode(slug, absoluteEpisode, ctx)
             if (mapped != null) {
                 val html = fetch(
-                    "$BASE/anime/stream/$slug/staffel-${mapped.first}/episode-${mapped.second}",
+                    "$BASE/anime/$slug/staffel-${mapped.first}/episode-${mapped.second}",
                     ctx,
                 )
                 if (html != null) {
-                    val parsed = AniWorldParser.parseLanguages(html)
+                    val parsed = AniWorldParser.parseHosters(html)
                     if (parsed.isNotEmpty()) {
-                        byLanguage = parsed
+                        hosters = parsed.toMutableList()
                         matchedHtml = html
                     }
                 }
             }
         }
-        if (byLanguage.isEmpty()) return emptyList()
+        if (hosters.isEmpty()) return emptyList()
 
         val titles = matchedHtml?.let(AniWorldParser::episodeTitles) ?: AniWorldParser.EpisodeTitles(null, null)
         val episodeTitleGerman = titles.german
         val episodeTitleEnglish = titles.english
 
         for (language in LANGUAGE_ORDER) {
-            val targets = byLanguage[language]?.take(4) ?: continue
+            val targets = hosters
+                .filter { it.languageId == language }
+                .sortedBy { providerRank(it.provider) }
+                .take(4)
+            if (targets.isEmpty()) continue
+
             val sources = coroutineScope {
-                targets.map { target ->
+                targets.map { hoster ->
                     async(Dispatchers.IO) {
-                        val embed = resolveRedirect(target, ctx) ?: return@async null
+                        val embed = resolveRedirect(hoster.playUrl, ctx) ?: return@async null
                         val direct = resolveEmbed(embed, ctx) ?: return@async null
                         val proxied = "/api/hls/stream.m3u8?u=" + URLEncoder.encode(direct, Charsets.UTF_8)
                         PlaySource(
                             id = id,
-                            name = "$name ${languageLabel(language)}",
+                            name = listOfNotNull(name, hoster.provider.ifBlank { null }, languageShort(language))
+                                .joinToString(" "),
                             kind = "hls",
                             url = proxied,
                             languages = listOf(if (language == 1) "German" else "Japanese"),
@@ -145,7 +150,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
                 return entry.seasons
             }
         }
-        val seriesHtml = fetch("$BASE/anime/stream/$slug", ctx) ?: return emptyList()
+        val seriesHtml = fetch("$BASE/anime/$slug", ctx) ?: return emptyList()
         val seasons = AniWorldParser.seasonNumbers(seriesHtml)
         if (seasons.isEmpty()) return emptyList()
 
@@ -154,7 +159,7 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
             seasons.map { season ->
                 async(Dispatchers.IO) {
                     gate.withPermit {
-                        val html = fetch("$BASE/anime/stream/$slug/staffel-$season", ctx) ?: return@withPermit null
+                        val html = fetch("$BASE/anime/$slug/staffel-$season", ctx) ?: return@withPermit null
                         val maxEpisode = AniWorldParser.episodeNumbers(html, season).maxOrNull()
                         if (maxEpisode == null) null else SeasonCount(season, maxEpisode)
                     }
@@ -189,21 +194,21 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
 
         for (title in titles) {
             val text = runCatching {
-                ctx.http.get("$BASE/ajax/seriesSearch?keyword=" + URLEncoder.encode(title, Charsets.UTF_8)) {
+                ctx.http.get("$BASE/api/search/suggest?term=" + URLEncoder.encode(title, Charsets.UTF_8)) {
                     header(HttpHeaders.UserAgent, UA)
                     header(HttpHeaders.Accept, "application/json")
                 }.bodyAsText()
-            }.onFailure { AppLog.w("aniworld", "Series search failed for \"$title\"", it) }
+            }.onFailure { AppLog.w("aniworld", "Search failed for \"$title\"", it) }
                 .getOrNull() ?: continue
 
             val results = runCatching {
-                Jsonx.parseToJsonElement(text).let { it as? JsonArray }.orEmpty().mapNotNull { el ->
-                    val obj = el.jsonObject
-                    val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    val link = obj["link"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    name to link
+                Jsonx.parseToJsonElement(text).obj()?.get("shows")?.arr().orEmpty().mapNotNull { el ->
+                    val obj = el.obj() ?: return@mapNotNull null
+                    val name = obj["name"]?.str() ?: return@mapNotNull null
+                    val url = obj["url"]?.str() ?: return@mapNotNull null
+                    name to url.substringAfter("/anime/", url).trim('/')
                 }
-            }.onFailure { AppLog.w("aniworld", "Invalid series search response for \"$title\"", it) }
+            }.onFailure { AppLog.w("aniworld", "Invalid search response for \"$title\"", it) }
                 .getOrDefault(emptyList())
             if (results.isEmpty()) continue
             if (fallback == null) fallback = results.first().second
@@ -273,7 +278,15 @@ class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
     private fun normalize(value: String): String =
         value.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
 
-    private fun languageLabel(language: Int): String = when (language) {
+    private fun providerRank(provider: String): Int = when (provider.lowercase()) {
+        "voe" -> 0
+        "vidmoly" -> 1
+        "filemoon" -> 2
+        "doodstream" -> 3
+        else -> 4
+    }
+
+    private fun languageShort(language: Int): String = when (language) {
         1 -> "German Dub"
         3 -> "German Sub"
         2 -> "English Sub"

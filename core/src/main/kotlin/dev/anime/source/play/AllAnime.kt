@@ -69,9 +69,18 @@ class AllAnimeProvider(cacheDir: java.io.File? = null) : PlaybackProvider {
         configFile?.takeIf { it.isFile }?.let { file ->
             runCatching {
                 val stored = json.decodeFromString<Config>(file.readText())
-                if (stored.buildId != Cfg.BUILD_ID || stored.qdMaskHex != Cfg.QD_MASK_HEX) config = stored
+                if ((stored.buildId != Cfg.BUILD_ID || stored.qdMaskHex != Cfg.QD_MASK_HEX) && !stored.isStale()) {
+                    config = stored
+                }
             }.onFailure { AppLog.w("allanime", "Ignoring unreadable config cache", it) }
         }
+    }
+
+    /** Build ids are monotonic; never let an older remote/cache config undo a rotation. */
+    private fun Config.isStale(): Boolean {
+        val remote = buildId.toIntOrNull() ?: return false
+        val baked = Cfg.BUILD_ID.toIntOrNull() ?: return false
+        return remote < baked
     }
 
     @Serializable
@@ -113,6 +122,10 @@ class AllAnimeProvider(cacheDir: java.io.File? = null) : PlaybackProvider {
                 val parsed = runCatching { json.decodeFromString<Config>(text) }
                     .onFailure { AppLog.w("allanime", "Remote config invalid: $url", it) }
                     .getOrNull() ?: continue
+                if (parsed.isStale()) {
+                    AppLog.w("allanime", "Ignoring stale remote config ${parsed.buildId} from $url")
+                    continue
+                }
 
                 config = parsed
                 runCatching { configFile?.writeText(text) }
@@ -604,7 +617,7 @@ class AllAnimeProvider(cacheDir: java.io.File? = null) : PlaybackProvider {
         const val BACKOFF_BASE_MS = 30_000L
         const val BACKOFF_MAX_MS = 10L * 60_000
 
-        const val BUILD_ID = "182"
+        const val BUILD_ID = "194"
         const val API_URL = "https://api.mkissa.net/api"
         const val BOOTSTRAP_URL = "https://api.mkissa.net/client-crypto/v1/bootstrap"
         const val REFERER = "https://mkissa.to"
@@ -613,12 +626,12 @@ class AllAnimeProvider(cacheDir: java.io.File? = null) : PlaybackProvider {
         const val KEY_GROUP = "mkissa"
         const val EPISODE_LANE = "k7"
         const val QD_MASK_HEX =
-            "3b39c164fc7fafeebc0d766575f8930b09f50354e71084906034f1947a6ad1c6"
+            "bf361698a6d16452c45e4275a207fcf4cca67dd1b1b4ca397cdd5e5375ddf400"
         const val EPISODE_QUERY =
             "query(\$showId:String!,\$translationType:VaildTranslationTypeEnumType!,\$episodeString:String!){episode(showId:\$showId translationType:\$translationType episodeString:\$episodeString){sourceUrls show{_id}}}"
-        const val EPOCH_BUCKET_MS = 604_800_000L
-        const val BOOT_LABEL = "UCCk4NP:"
-        const val BOOT_SIG_TEMPLATE = "{referer_host}.{build_id}.{key_group}.{epoch}.{lane}"
+        const val EPOCH_BUCKET_MS = 315_360_000_000L
+        const val BOOT_LABEL = "5QBMvTG:"
+        const val BOOT_SIG_TEMPLATE = "{lane}/{key_group}/{epoch}/{build_id}/{referer_host}"
         const val AA_REQ_SEED_TEMPLATE = "{epoch}:{build_id}:{qh}:{ts}:{lane}"
 
         const val SEARCH_QUERY =

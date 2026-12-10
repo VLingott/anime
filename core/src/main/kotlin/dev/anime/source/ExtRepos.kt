@@ -15,8 +15,8 @@ import java.net.URI
 
 /**
  * Adapter for one site entry from a shared extension index
- * (kohi-den/extensions, yuzono/anime-extensions). It registers the site,
- * probes/ranks it, but does not scrape: real lookup would need per-site code.
+ * (yuzono/anime-repo). It registers the site, probes/ranks it, but does not
+ * scrape: real lookup would need per-site code.
  */
 class ExtensionSiteSource(
     override val id: String,
@@ -37,20 +37,20 @@ object ExtRepos {
 
     private const val INDEX_TIMEOUT_MS = 15_000L
 
-    private fun kohiDenUrl(): String =
-        System.getenv("KOHIDEN_INDEX_URL")
-            ?: "https://kohiden.xyz/Kohi-den/extensions/raw/branch/main/index.min.json"
+    private fun indexUrls(): List<String> =
+        System.getenv("ANIME_EXT_INDEX_URLS")?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.startsWith("http") }
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf("https://raw.githubusercontent.com/yuzono/anime-repo/repo/index.min.json")
 
-    private fun yuzonoUrl(): String =
-        System.getenv("YUZONO_INDEX_URL")
-            ?: "https://raw.githubusercontent.com/yuzono/anime-repo/repo/index.min.json"
-
-    /** Loads both lists concurrently; a failing list is skipped, not fatal. */
+    /** Loads the lists concurrently; a failing list is skipped, not fatal. */
     suspend fun load(ctx: SourceContext): List<StreamSource> = coroutineScope {
-        listOf(
-            async { fetchIndex(ctx, "koh", kohiDenUrl()) },
-            async { fetchIndex(ctx, "yuz", yuzonoUrl()) },
-        ).awaitAll().flatten().distinctBy { siteKey(it.name, it.baseUrl) }
+        indexUrls()
+            .mapIndexed { index, url -> async { fetchIndex(ctx, "ext$index", url) } }
+            .awaitAll()
+            .flatten()
+            .distinctBy { siteKey(it.name, it.baseUrl) }
     }
 
     private fun siteKey(name: String, baseUrl: String): String {

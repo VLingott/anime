@@ -118,7 +118,20 @@ class HlsProxy(
         isAllAnimeHost(url) -> AllAnimeProvider.Cfg.REFERER to AllAnimeProvider.Cfg.REFERER + "/"
         isOkRuHost(url) -> "https://ok.ru" to "https://ok.ru/"
         isHanimeHost(url) -> "https://hanime.tv" to "https://hanime.tv/"
+        isMegaPlayHost(url) -> "https://megaplay.buzz" to "https://megaplay.buzz/"
         else -> FlixCloud.BASE to FlixCloud.BASE + "/"
+    }
+
+    private fun isMegaPlayHost(url: String): Boolean {
+        val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
+        return host == "megaplay.buzz" || host.endsWith(".megaplay.buzz") ||
+            host == "megaplay-1.buzz" || host.endsWith(".megaplay-1.buzz") ||
+            host == "vidtube.site" || host.endsWith(".vidtube.site") ||
+            host == "nexabloom.top" || host.endsWith(".nexabloom.top") ||
+            host == "shiora.top" || host.endsWith(".shiora.top") ||
+            host == "imgnex.top" || host.endsWith(".imgnex.top") ||
+            host == "mysubsplay.com" || host.endsWith(".mysubsplay.com") ||
+            host == "emeralddrift.world" || host.endsWith(".emeralddrift.world")
     }
 
     private fun isOkRuHost(url: String): Boolean {

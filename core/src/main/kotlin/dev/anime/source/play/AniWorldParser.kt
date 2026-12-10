@@ -1,32 +1,42 @@
 package dev.anime.source.play
 
+import org.jsoup.Jsoup
+
 internal object AniWorldParser {
     data class EpisodeTitles(val german: String?, val english: String?)
+    data class Hoster(
+        val provider: String,
+        val languageId: Int,
+        val languageLabel: String,
+        val playUrl: String,
+    )
 
-    private val germanTitlePattern = Regex("""class="episodeGermanTitle">([^<]*)<""")
-    private val englishTitlePattern = Regex("""class="episodeEnglishTitle">([^<]*)<""")
-    private val listItem = Regex("""<li[^>]*data-lang-key="(\d+)"[^>]*>""")
-    private val linkTarget = Regex("""data-link-target="([^"]+)"""")
     private val seasonPattern = Regex("""staffel-(\d+)""")
     private val episodePattern = Regex("""staffel-(\d+)/episode-(\d+)""")
 
-    fun parseLanguages(html: String): LinkedHashMap<Int, List<String>> {
-        val byLanguage = LinkedHashMap<Int, MutableList<String>>()
-        for (match in listItem.findAll(html)) {
-            val tag = match.value
-            val language = match.groupValues[1].toIntOrNull() ?: continue
-            val target = linkTarget.find(tag)?.groupValues?.get(1) ?: continue
-            byLanguage.getOrPut(language) { mutableListOf() }.add(target)
+    fun parseHosters(html: String): List<Hoster> = Jsoup.parse(html)
+        .select("button[data-play-url]")
+        .mapNotNull { element ->
+            val playUrl = element.attr("data-play-url").trim()
+            if (playUrl.isEmpty()) return@mapNotNull null
+            Hoster(
+                provider = element.attr("data-provider-name").trim(),
+                languageId = element.attr("data-language-id").toIntOrNull() ?: 0,
+                languageLabel = element.attr("data-language-label").trim(),
+                playUrl = playUrl,
+            )
         }
-        return byLanguage.mapValuesTo(LinkedHashMap()) { (_, targets) -> targets.distinct() }
-    }
+        .distinctBy { it.playUrl }
 
-    fun episodeTitles(html: String): EpisodeTitles = EpisodeTitles(
-        german = germanTitlePattern.find(html)?.groupValues?.get(1)
-            ?.let(::decodeEntities)?.let(::cleanEpisodeTitle),
-        english = englishTitlePattern.find(html)?.groupValues?.get(1)
-            ?.let(::decodeEntities)?.let(::cleanEpisodeTitle),
-    )
+    fun episodeTitles(html: String): EpisodeTitles {
+        val doc = Jsoup.parse(html)
+        return EpisodeTitles(
+            german = doc.selectFirst(".episode-title__main")?.text()
+                ?.let(::cleanEpisodeTitle),
+            english = doc.selectFirst(".episode-title__alt")?.text()
+                ?.let(::cleanEpisodeTitle),
+        )
+    }
 
     fun seasonNumbers(html: String): List<Int> = seasonPattern.findAll(html)
         .mapNotNull { it.groupValues[1].toIntOrNull() }
@@ -52,15 +62,4 @@ internal object AniWorldParser {
         .replace(Regex("""\s*\[Episode\s+\d+]\s*$"""), "")
         .trim()
         .takeIf { it.isNotEmpty() }
-
-    fun decodeEntities(value: String): String = value
-        .replace("&#039;", "'")
-        .replace("&apos;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace(Regex("""&#(\d+);""")) { match ->
-            match.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: match.value
-        }
 }
