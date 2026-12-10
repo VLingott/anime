@@ -7,6 +7,10 @@ import dev.anime.source.SourceContext
 import dev.anime.source.play.AllAnimeProvider
 import dev.anime.source.play.AniHqProvider
 import dev.anime.source.play.AniKotoProvider
+import dev.anime.source.play.AnichiProvider
+import dev.anime.source.play.AniWaveProvider
+import dev.anime.source.play.AnimeKaiProvider
+import dev.anime.source.play.AnimeSogoProvider
 import dev.anime.source.play.AnimeSugeProvider
 import dev.anime.source.play.AnimeToastProvider
 import dev.anime.source.play.AniWorldProvider
@@ -70,6 +74,10 @@ class PlaybackService(
             AniKotoProvider(),
             AniHqProvider(),
             AnimeSugeProvider(),
+            AnimeSogoProvider(),
+            AnichiProvider(),
+            AnimeKaiProvider(),
+            AniWaveProvider(),
             AnimeToastProvider(),
             AniZoneProvider(),
         ),

@@ -8,11 +8,12 @@ import org.jsoup.Jsoup
 import java.net.URLEncoder
 
 /**
- * AnimeSuge is another AniKoto-theme site: filter pages and watch pages are
- * HTML, while episode/server lists and MegaPlay sources use the same ajax
- * endpoints as [AniKotoProvider].
+ * AniKoto-theme sites. Search and watch pages are HTML; episode/server lists
+ * and MegaPlay sources use the same ajax endpoints as [AniKotoProvider].
+ * Sites differ only by base URL and whether the show path is `/anime/` or
+ * `/watch/`.
  */
-class AnimeSugeProvider : AniKotoProvider() {
+open class AnimeSugeProvider : AniKotoProvider() {
     override val id = "animesuge"
     override val name = "AnimeSuge"
     override val priority = 25
@@ -20,6 +21,8 @@ class AnimeSugeProvider : AniKotoProvider() {
     override val base = System.getenv("ANIMESUGE_BASE")?.trim()?.trimEnd('/')
         ?.takeIf { it.startsWith("http") }
         ?: BASE
+
+    protected open val section = "anime"
 
     override suspend fun search(query: String, ctx: SourceContext): List<Show> {
         val html = fetch(
@@ -31,15 +34,21 @@ class AnimeSugeProvider : AniKotoProvider() {
         return runCatching {
             Jsoup.parse(html, base).select("div.item").mapNotNull { item ->
                 val anchor = item.selectFirst(".name a")
-                    ?: item.selectFirst("a.poster[href*=/anime/]")
+                    ?: item.selectFirst("a.name")
+                    ?: item.selectFirst(".name")?.selectFirst("a")
+                    ?: item.selectFirst("a.poster[href*=\"/$section/\"]")
                     ?: return@mapNotNull null
                 val href = anchor.absUrl("href").ifBlank { anchor.attr("href") }
-                val slug = href.substringAfter("/anime/", "").substringBefore("/ep-").trim('/')
+                val slug = href.substringAfter("/$section/", "").substringBefore("/ep-").trim('/')
                 if (slug.isEmpty()) return@mapNotNull null
+                val title = anchor.text().trim()
+                    .ifBlank { anchor.attr("data-jp").trim() }
+                    .ifBlank { item.selectFirst("img")?.attr("alt")?.trim().orEmpty() }
+                if (title.isEmpty()) return@mapNotNull null
                 Show(
-                    title = anchor.text().trim(),
+                    title = title,
                     titleJp = anchor.attr("data-jp").trim().takeIf { it.isNotEmpty() },
-                    url = "$base/anime/$slug",
+                    url = "$base/$section/$slug",
                 )
             }.distinctBy { it.url }
         }.onFailure { AppLog.w("animesuge", "Search results unreadable for \"$query\"", it) }
@@ -51,19 +60,6 @@ class AnimeSugeProvider : AniKotoProvider() {
         return Jsoup.parse(page).selectFirst("[data-id]")?.attr("data-id")?.trim()
             ?.takeIf { it.isNotEmpty() }
     }
-
-    override fun parseServers(html: String): List<Server> = runCatching {
-        val doc = Jsoup.parseBodyFragment(html, base)
-        doc.select("div.server-type[data-type]").flatMap { group ->
-            val type = group.attr("data-type").ifBlank { "sub" }
-            group.select("div.server[data-link-id]").mapNotNull { server ->
-                val linkId = server.attr("data-link-id").trim()
-                if (linkId.isEmpty() || linkId.contains("://")) return@mapNotNull null
-                Server(linkId = linkId, name = server.text().trim(), type = type)
-            }
-        }
-    }.onFailure { AppLog.w("animesuge", "Server list unreadable", it) }
-        .getOrDefault(emptyList())
 
     private companion object {
         const val BASE = "https://animesuge.cz"

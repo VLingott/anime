@@ -223,11 +223,11 @@ open class AniKotoProvider : PlaybackProvider {
     /** Sites in this family disagree only on the server-list markup. */
     protected open fun parseServers(html: String): List<Server> = runCatching {
         val doc = Jsoup.parseBodyFragment(html, base)
-        doc.select("div.servers > div.type").flatMap { group ->
+        doc.select("div.servers > div.type, div.server-type[data-type], div.type[data-type]").flatMap { group ->
             val type = group.attr("data-type").ifBlank {
                 if (group.selectFirst("label")?.text()?.contains("DUB", true) == true) "dub" else "sub"
             }
-            group.select("li[data-link-id]").mapNotNull { item ->
+            group.select("li[data-link-id], div.server[data-link-id], a.server[data-link-id]").mapNotNull { item ->
                 val linkId = item.attr("data-link-id").trim()
                 if (linkId.isEmpty()) return@mapNotNull null
                 Server(linkId = linkId, name = item.text().trim(), type = type)
