@@ -26,6 +26,7 @@ import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.rememberWindowState
 import androidx.compose.ui.window.application
 import dev.anime.search.Details
+import dev.anime.cache.ByteLruCache
 import dev.anime.cache.CacheManager
 import dev.anime.search.PlaybackService
 import dev.anime.store.FileRecentsStore
@@ -48,6 +49,7 @@ import dev.anime.util.UpdateCheckGate
 import dev.anime.util.isNewerVersion
 import dev.anime.web.HlsProxy
 import fi.iki.elonen.NanoHTTPD
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -58,7 +60,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.awt.image.BufferedImage
-import java.io.ByteArrayInputStream
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
@@ -157,23 +158,25 @@ private object DesktopProgress : dev.anime.ui.ProgressStore {
 }
 
 private object DesktopImages : ImageHost {
-    private val cache = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<String, ImageBitmap>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?) = size > 256
-        },
-    )
+    private val cache = ByteLruCache<String, ImageBitmap>(64L * 1024 * 1024) { bitmap ->
+        bitmap.width.toLong() * bitmap.height * 4
+    }
 
     @Composable
     override fun Image(url: String?, modifier: Modifier, contentScale: ContentScale) {
-        var bitmap by remember(url) { mutableStateOf(url?.let { cache[it] }) }
+        var bitmap by remember(url) { mutableStateOf(url?.let { cache.get(it) }) }
         LaunchedEffect(url) {
             if (url == null || bitmap != null) return@LaunchedEffect
             bitmap = withContext(Dispatchers.IO) {
                 runCatching {
-                    val bytes = URL(url).openStream().use { it.readBytes() }
-                    ImageIO.read(ByteArrayInputStream(bytes))?.toComposeImageBitmap()
+                    val connection = URL(url).openConnection()
+                    connection.connectTimeout = 8_000
+                    connection.readTimeout = 15_000
+                    connection.getInputStream().use { input ->
+                        ImageIO.read(input)?.toComposeImageBitmap()
+                    }
                 }.onFailure { AppLog.w("images", "Could not load image", it) }.getOrNull()
-            }?.also { cache[url] = it }
+            }?.also { cache.put(url, it) }
         }
         val bmp = bitmap
         if (bmp == null) {
@@ -183,6 +186,9 @@ private object DesktopImages : ImageHost {
         }
     }
 }
+
+private val streamInfBandwidth = Regex("BANDWIDTH=(\\d+)")
+private val streamInfHeight = Regex("RESOLUTION=\\d+x(\\d+)")
 
 private class DesktopPlayerHost(
     private val onFullscreen: (Boolean) -> Unit,
@@ -196,22 +202,38 @@ private class DesktopPlayerHost(
         onFullscreen(fullscreen)
     }
 
-    override suspend fun probeResolutions(url: String): List<PlayerResolution> = withContext(Dispatchers.IO) {
-        runCatching {
-            val connection = java.net.URI(url).toURL().openConnection()
-            connection.connectTimeout = 6_000
-            connection.readTimeout = 6_000
-            val text = connection.getInputStream().use { it.readBytes().toString(Charsets.UTF_8) }
-            val out = LinkedHashMap<String, PlayerResolution>()
-            for (line in text.lineSequence()) {
-                if (!line.startsWith("#EXT-X-STREAM-INF:")) continue
-                val bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1) ?: continue
-                val height = Regex("RESOLUTION=\\d+x(\\d+)").find(line)?.groupValues?.get(1) ?: continue
-                out[bandwidth] = PlayerResolution(bandwidth, height + "p")
+    private val probeCache = object : LinkedHashMap<String, List<PlayerResolution>>(8, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, List<PlayerResolution>>?,
+        ) = size > 16
+    }
+    private val probesInFlight = ConcurrentHashMap<String, CompletableDeferred<List<PlayerResolution>>>()
+
+    fun cachedResolutions(url: String): List<PlayerResolution> =
+        synchronized(probeCache) { probeCache[url] }.orEmpty()
+
+    override suspend fun probeResolutions(url: String): List<PlayerResolution> {
+        synchronized(probeCache) { probeCache[url] }?.let { return it }
+        val mine = CompletableDeferred<List<PlayerResolution>>()
+        probesInFlight.putIfAbsent(url, mine)?.let { return it.await() }
+        var result: List<PlayerResolution> = emptyList()
+        try {
+            result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val connection = java.net.URI(url).toURL().openConnection()
+                    connection.connectTimeout = 6_000
+                    connection.readTimeout = 6_000
+                    val text = connection.getInputStream().use { it.readBytes().toString(Charsets.UTF_8) }
+                    parseStreamVariants(text)
+                }.onFailure { AppLog.w("player", "Resolution probe failed", it) }
+                    .getOrDefault(emptyList())
             }
-            out.values.toList()
-        }.onFailure { AppLog.w("player", "Resolution probe failed", it) }
-            .getOrDefault(emptyList())
+        } finally {
+            probesInFlight.remove(url)
+            if (result.isNotEmpty()) synchronized(probeCache) { probeCache[url] = result }
+            mine.complete(result)
+        }
+        return result
     }
 
     @Composable
@@ -246,6 +268,7 @@ private class DesktopPlayerHost(
                     startMs = resumeMs,
                     widgetWidth = w,
                     widgetHeight = h,
+                    initialResolutions = cachedResolutions(url),
                     onFrame = { frame = it },
                     onProgress = { position, duration -> currentProgress(position, duration) },
                     onError = { reason ->
@@ -295,6 +318,18 @@ private class DesktopPlayerHost(
 }
 
 private const val UPDATE_REPO = "VLingott/anime"
+
+internal fun parseStreamVariants(text: String): List<PlayerResolution> {
+    if (!text.contains("#EXT-X-STREAM-INF")) return emptyList()
+    val out = LinkedHashMap<String, PlayerResolution>()
+    for (line in text.lineSequence()) {
+        if (!line.startsWith("#EXT-X-STREAM-INF:")) continue
+        val bandwidth = streamInfBandwidth.find(line)?.groupValues?.get(1) ?: continue
+        val height = streamInfHeight.find(line)?.groupValues?.get(1) ?: continue
+        out[bandwidth] = PlayerResolution(bandwidth, height + "p")
+    }
+    return out.values.toList()
+}
 
 private class DesktopUpdateChecker(private val currentVersion: String) : UpdateChecker {
     private val stateFlow = kotlinx.coroutines.flow.MutableStateFlow<dev.anime.ui.UpdateUiState?>(null)
@@ -480,6 +515,31 @@ fun main() {
     val updateChecker = DesktopUpdateChecker(appVersion)
     application {
         val windowState = rememberWindowState(width = 1280.dp, height = 860.dp)
+        val deps = remember {
+            Deps(
+                core = CoreHandles(Core.ctx, Core.aniList, Core.tvmaze, Core.details, Core.playback, Core.cacheDir),
+                player = DesktopPlayerHost { fullscreen ->
+                    windowState.placement =
+                        if (fullscreen) WindowPlacement.Fullscreen else WindowPlacement.Floating
+                },
+                images = DesktopImages,
+                progress = DesktopProgress,
+                appVersion = appVersion,
+                updateChecker = updateChecker,
+                clearCache = { CacheManager.clear(Core.cacheDir) },
+                cacheBytes = { CacheManager.size(Core.cacheDir) },
+                openUrl = { url ->
+                    runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(url)) }
+                        .onFailure { AppLog.w("link", "Could not open $url", it) }
+                },
+                recents = FileRecentsStore(
+                    java.io.File(
+                        System.getenv("XDG_DATA_HOME") ?: (System.getProperty("user.home") + "/.local/share"),
+                        "anime/recents.json",
+                    ),
+                ),
+            )
+        }
         Window(
             onCloseRequest = ::exitApplication,
             title = "Anime",
@@ -495,31 +555,7 @@ fun main() {
                 window.addWindowFocusListener(listener)
                 onDispose { window.removeWindowFocusListener(listener) }
             }
-            App(
-                Deps(
-                    core = CoreHandles(Core.ctx, Core.aniList, Core.tvmaze, Core.details, Core.playback, Core.cacheDir),
-                    player = DesktopPlayerHost { fullscreen ->
-                        windowState.placement =
-                            if (fullscreen) WindowPlacement.Fullscreen else WindowPlacement.Floating
-                    },
-                    images = DesktopImages,
-                    progress = DesktopProgress,
-                    appVersion = appVersion,
-                    updateChecker = updateChecker,
-                    clearCache = { CacheManager.clear(Core.cacheDir) },
-                    cacheBytes = { CacheManager.size(Core.cacheDir) },
-                    openUrl = { url ->
-                        runCatching { java.awt.Desktop.getDesktop().browse(java.net.URI(url)) }
-                            .onFailure { AppLog.w("link", "Could not open $url", it) }
-                    },
-                    recents = FileRecentsStore(
-                        java.io.File(
-                            System.getenv("XDG_DATA_HOME") ?: (System.getProperty("user.home") + "/.local/share"),
-                            "anime/recents.json",
-                        ),
-                    ),
-                ),
-            )
+            App(deps)
         }
     }
 }

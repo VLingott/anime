@@ -1,12 +1,13 @@
 package dev.anime.util
 
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object AppLog {
     private const val MAX_BYTES = 2_000_000L
+    private val stampFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     @Volatile private var file: File? = null
 
     fun init(target: File) {
@@ -20,7 +21,7 @@ object AppLog {
 
     private fun write(level: String, tag: String, message: String, error: Throwable?) {
         val target = file ?: return
-        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+        val stamp = LocalDateTime.now().format(stampFormat)
         val detail = error?.let {
             "\n  " + it::class.simpleName + ": " + (it.message ?: "") +
                 it.stackTrace.take(8).joinToString("") { frame -> "\n    at $frame" }

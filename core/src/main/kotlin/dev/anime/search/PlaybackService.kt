@@ -7,7 +7,10 @@ import dev.anime.source.SourceContext
 import dev.anime.source.play.AllAnimeProvider
 import dev.anime.source.play.AniHqProvider
 import dev.anime.source.play.AniKotoProvider
+import dev.anime.source.play.AnimeSugeProvider
+import dev.anime.source.play.AnimeToastProvider
 import dev.anime.source.play.AniWorldProvider
+import dev.anime.source.play.AniZoneProvider
 import dev.anime.source.play.HanimeProvider
 import dev.anime.source.play.PlaybackProvider
 import dev.anime.source.play.ReAnimeProvider
@@ -64,6 +67,9 @@ class PlaybackService(
             AllAnimeProvider(cacheDir),
             AniKotoProvider(),
             AniHqProvider(),
+            AnimeSugeProvider(),
+            AnimeToastProvider(),
+            AniZoneProvider(),
         ),
     val health: ProviderHealth = ProviderHealth(),
 ) {

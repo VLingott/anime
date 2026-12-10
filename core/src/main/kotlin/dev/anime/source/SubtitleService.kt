@@ -15,6 +15,8 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.net.URLEncoder
 
+private val imdbNormalize = Regex("[^a-z0-9]+")
+
 /**
  * Online subtitle lookup for streams that carry no subtitle track.
  *
@@ -183,7 +185,7 @@ class SubtitleService(cacheDir: File? = null) {
 
     private fun normalize(value: String?): String? = value
         ?.lowercase()
-        ?.replace(Regex("[^a-z0-9]+"), " ")
+        ?.replace(imdbNormalize, " ")
         ?.trim()
         ?.ifEmpty { null }
 

@@ -16,7 +16,16 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+
+private val breakTag = Regex("<br\\s*/?>\\n?\\s*")
+private val htmlTag = Regex("<[^>]+>")
+private val spacedNewlines = Regex("\\s+\\n\\s+")
+private val tripleNewline = Regex("\\n{3,}")
+private val colorHex = Regex("^#?[0-9a-fA-F]{6}$")
 
 /**
  * Aired episode count for a releasing show: AniList's `nextAiringEpisode.episode`
@@ -34,11 +43,19 @@ class Details(private val ctx: SourceContext) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DetailResult>?) = size > 256
         },
     )
+    private val locks = ConcurrentHashMap<String, Mutex>()
 
     suspend fun byId(rawId: String): DetailResult? {
         val id = rawId.trim().toIntOrNull() ?: return null
-        hot[id.toString()]?.let { return it }
+        val key = id.toString()
+        hot[key]?.let { return it }
+        return locks.getOrPut(key) { Mutex() }.withLock {
+            hot[key]?.let { return@withLock it }
+            fetch(id)?.also { hot[key] = it }
+        }
+    }
 
+    private suspend fun fetch(id: Int): DetailResult? {
         val gql = """
             query (${'$'}id: Int) { Media(id: ${'$'}id, type: ANIME) {
               id isAdult title { romaji english native } synonyms description(asHtml: false)
@@ -53,7 +70,7 @@ class Details(private val ctx: SourceContext) {
         """.trimIndent()
         val body = """{"query":${Jsonx.encodeToString(gql)},"variables":{"id":$id}}"""
 
-        val result = try {
+        return try {
             val text = ctx.http.post("https://graphql.anilist.co") {
                 contentType(ContentType.Application.Json)
                 setBody(body)
@@ -121,26 +138,23 @@ class Details(private val ctx: SourceContext) {
         } catch (_: Exception) {
             null
         }
-
-        if (result != null) hot[id.toString()] = result
-        return result
     }
 
     private fun cleanDescription(d: String): String =
-        d.replace(Regex("<br\\s*/?>\\n?\\s*"), "\n\n")
-            .replace(Regex("<[^>]+>"), "")
+        d.replace(breakTag, "\n\n")
+            .replace(htmlTag, "")
             .replace("&nbsp;", " ")
             .replace("&amp;", "&")
             .replace("&quot;", "\"")
             .replace("&#039;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
-            .replace(Regex("\\s+\\n\\s+"), "\n\n")
-            .replace(Regex("\\n{3,}"), "\n\n")
+            .replace(spacedNewlines, "\n\n")
+            .replace(tripleNewline, "\n\n")
             .trim()
 
     private fun normalizeColor(c: String): String? =
-        if (Regex("^#?[0-9a-fA-F]{6}$").matches(c)) c.removePrefix("#").let { "#$it" } else null
+        if (colorHex.matches(c)) c.removePrefix("#").let { "#$it" } else null
 
     private fun dateOf(o: kotlinx.serialization.json.JsonObject): String? {
         val y = o["year"]?.str()?.toIntOrNull() ?: return null

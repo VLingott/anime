@@ -23,6 +23,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 
+private val snippetHtmlTag = Regex("<[^>]+>")
+private val snippetWhitespace = Regex("\\s+")
+
 @Serializable
 data class AniListTag(
     val name: String,
@@ -173,8 +176,8 @@ class AniListSource(cacheDir: java.io.File? = null) : SourceAdapter {
                 externalId = o["id"]?.jsonPrimitive?.contentOrNullSafe(),
                 synonyms = o["synonyms"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNullSafe() } ?: emptyList(),
                 snippet = o["description"]?.jsonPrimitive?.contentOrNullSafe()
-                    ?.replace(Regex("<[^>]+>"), "")
-                    ?.replace(Regex("\\s+"), " ")
+                    ?.replace(snippetHtmlTag, "")
+                    ?.replace(snippetWhitespace, " ")
                     ?.let { d ->
                         if (d.length <= 600) d else d.take(600).trimEnd()
                             .trimEnd { ch -> ch in ".,;:!?…·-–—\"'" } + "…"

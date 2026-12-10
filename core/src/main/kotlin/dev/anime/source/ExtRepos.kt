@@ -13,6 +13,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.net.URI
 
+private val siteNameNoise = Regex("[^a-z0-9]")
+
 /**
  * Adapter for one site entry from a shared extension index
  * (yuzono/anime-repo). It registers the site, probes/ranks it, but does not
@@ -54,7 +56,7 @@ object ExtRepos {
     }
 
     private fun siteKey(name: String, baseUrl: String): String {
-        val normName = name.lowercase().replace(Regex("[^a-z0-9]"), "")
+        val normName = name.lowercase().replace(siteNameNoise, "")
         val host = runCatching { URI(baseUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull() ?: baseUrl
         return "$normName@$host"
     }

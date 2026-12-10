@@ -1226,7 +1226,7 @@ private fun SearchScreen(
         }.onFailure { AppLog.w("search", "Search request failed", it) }.getOrDefault(emptyList())
     }
 
-    LaunchedEffect(filters, includeAdult) {
+    LaunchedEffect(filters.copy(showFilters = false), includeAdult) {
         loading = true
         showSkeleton = false
         loadingMore = false
@@ -2893,10 +2893,12 @@ private fun PlayerOverlay(
 
     LaunchedEffect(sources) {
         if (sources.isEmpty()) return@LaunchedEffect
-        val seeded = sources.mapNotNull { source ->
-            val cached = deps.core.playback.cachedResolutions(source.url)
-            if (cached.isEmpty()) null else source.url to cached.map { PlayerResolution(it.id, it.label) }
-        }.toMap()
+        val seeded = withContext(Dispatchers.IO) {
+            sources.mapNotNull { source ->
+                val cached = deps.core.playback.cachedResolutions(source.url)
+                if (cached.isEmpty()) null else source.url to cached.map { PlayerResolution(it.id, it.label) }
+            }.toMap()
+        }
         if (seeded.isNotEmpty()) probedResolutions = probedResolutions + seeded
 
         val missing = sources.map { it.url }.distinct()
@@ -2912,11 +2914,13 @@ private fun PlayerOverlay(
             }.awaitAll()
         }
         probedResolutions = probedResolutions + results
-        results.forEach { (url, resolutions) ->
-            deps.core.playback.storeResolutions(
-                url,
-                resolutions.map { StreamResolution(it.id, it.label) },
-            )
+        withContext(Dispatchers.IO) {
+            results.forEach { (url, resolutions) ->
+                deps.core.playback.storeResolutions(
+                    url,
+                    resolutions.map { StreamResolution(it.id, it.label) },
+                )
+            }
         }
     }
 

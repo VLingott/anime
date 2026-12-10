@@ -72,10 +72,12 @@ import dev.anime.util.UpdateCheckGate
 import dev.anime.util.isNewerVersion
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -139,7 +141,10 @@ class MainActivity : ComponentActivity() {
                 kotlinx.coroutines.delay(15 * 60_000L)
             }
         }
-        setContent { App(androidDeps(this, updateChecker)) }
+        setContent {
+            val deps = remember { androidDeps(this, updateChecker) }
+            App(deps)
+        }
     }
 }
 
@@ -220,15 +225,36 @@ internal class AndroidPlayerHost(private val activity: Activity) : PlayerHost {
 
     private fun insets() = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
 
-    override suspend fun probeResolutions(url: String): List<PlayerResolution> = withContext(Dispatchers.IO) {
-        runCatching {
-            val master = Uri.parse(url).getQueryParameter("u") ?: return@runCatching emptyList()
-            val result = AppCore.hls.handle(master)
-            val text = (result as? dev.anime.web.HlsProxy.Result.Playlist)?.text ?: return@runCatching emptyList()
-            parseResolutions(text).filter { it.id != "auto" }
-        }.onFailure { AppLog.w("player", "Resolution probe failed", it) }
-            .getOrDefault(emptyList())
+    override suspend fun probeResolutions(url: String): List<PlayerResolution> {
+        synchronized(probeCache) { probeCache[url] }?.let { return it }
+        val mine = CompletableDeferred<List<PlayerResolution>>()
+        probesInFlight.putIfAbsent(url, mine)?.let { return it.await() }
+        var result: List<PlayerResolution> = emptyList()
+        try {
+            result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val master = Uri.parse(url).getQueryParameter("u") ?: return@runCatching emptyList()
+                    val fetched = AppCore.hls.handle(master)
+                    val text = (fetched as? dev.anime.web.HlsProxy.Result.Playlist)?.text
+                        ?: return@runCatching emptyList()
+                    parseResolutions(text).filter { it.id != "auto" }
+                }.onFailure { AppLog.w("player", "Resolution probe failed", it) }
+                    .getOrDefault(emptyList())
+            }
+        } finally {
+            probesInFlight.remove(url)
+            if (result.isNotEmpty()) synchronized(probeCache) { probeCache[url] = result }
+            mine.complete(result)
+        }
+        return result
     }
+
+    private val probeCache = object : LinkedHashMap<String, List<PlayerResolution>>(8, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, List<PlayerResolution>>?,
+        ) = size > 16
+    }
+    private val probesInFlight = ConcurrentHashMap<String, CompletableDeferred<List<PlayerResolution>>>()
 
     @Composable
     override fun Video(
@@ -291,17 +317,11 @@ internal class AndroidPlayerHost(private val activity: Activity) : PlayerHost {
 
         LaunchedEffect(url) {
             repeat(2) { attempt ->
-                val options = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val master = Uri.parse(url).getQueryParameter("u") ?: return@runCatching emptyList()
-                        val result = AppCore.hls.handle(master)
-                        val text = (result as? dev.anime.web.HlsProxy.Result.Playlist)?.text ?: return@runCatching emptyList()
-                        parseResolutions(text)
-                    }.onFailure { AppLog.w("player", "Resolution probe failed", it) }
-                        .getOrDefault(emptyList())
-                }
+                val options = probeResolutions(url)
                 if (options.isNotEmpty()) {
-                    session.updateResolutions(options)
+                    session.updateResolutions(
+                        listOf(PlayerResolution("auto", "Auto", selected = true)) + options,
+                    )
                     return@LaunchedEffect
                 }
                 if (attempt == 0) delay(1_500)
@@ -322,7 +342,7 @@ internal class AndroidPlayerHost(private val activity: Activity) : PlayerHost {
             var sinceSave = 0L
             while (true) {
                 delay(250)
-                session.refresh()
+                session.tick()
                 sinceSave += 250
                 if (sinceSave >= 3_000 && player.duration > 0 && player.currentPosition > 0) {
                     sinceSave = 0
@@ -385,6 +405,15 @@ private class AndroidSession(private val player: ExoPlayer) : PlayerSession {
     private var subtitleOverrides: Map<String, Override> = emptyMap()
     private var subtitlesUserDisabled = false
     private var subtitlesAutoSelected = false
+
+    /** Cheap periodic state read used by the 250 ms progress ticker. */
+    fun tick() {
+        playing = player.isPlaying
+        buffering = player.playbackState == Player.STATE_BUFFERING
+        ended = player.playbackState == Player.STATE_ENDED
+        positionMs = player.currentPosition.coerceAtLeast(0L)
+        durationMs = player.duration.coerceAtLeast(0L)
+    }
 
     fun refresh() {
         playing = player.isPlaying
@@ -527,6 +556,9 @@ private class AndroidSession(private val player: ExoPlayer) : PlayerSession {
     }
 }
 
+private val bandwidthPattern = Regex("BANDWIDTH=(\\d+)")
+private val resolutionPattern = Regex("RESOLUTION=(\\d+)x(\\d+)")
+
 private fun parseResolutions(text: String): List<PlayerResolution> {
     if (!text.contains("#EXT-X-STREAM-INF")) return emptyList()
     val found = LinkedHashMap<String, String>()
@@ -534,8 +566,8 @@ private fun parseResolutions(text: String): List<PlayerResolution> {
     var label: String? = null
     for (line in text.lineSequence()) {
         if (line.startsWith("#EXT-X-STREAM-INF:")) {
-            bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull()
-            label = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)?.groupValues?.get(2)?.let { it + "p" }
+            bandwidth = bandwidthPattern.find(line)?.groupValues?.get(1)?.toLongOrNull()
+            label = resolutionPattern.find(line)?.groupValues?.get(2)?.let { it + "p" }
         } else if (line.isNotBlank() && !line.startsWith("#") && bandwidth != null) {
             found[bandwidth.toString()] = label ?: ((bandwidth ?: 0L) / 1000).toString() + " kbps"
             bandwidth = null

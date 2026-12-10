@@ -138,7 +138,13 @@ object ProgressStore : dev.anime.ui.ProgressStore {
     }
 
     /** episode ("season-episode") -> progress fraction 0..1 for the series. */
-    override fun fraction(id: Long, season: Int, episode: Int): Float? = fractions(id)["$season-$episode"]
+    override fun fraction(id: Long, season: Int, episode: Int): Float? {
+        val raw = prefs.getString(key(id, season, episode), null) ?: return null
+        val pos = raw.substringBefore('|').toLongOrNull() ?: return null
+        val dur = raw.substringAfter('|', "").toLongOrNull() ?: return null
+        if (dur <= 0) return null
+        return (pos.toFloat() / dur).coerceIn(0f, 1f)
+    }
 
     fun fractions(id: Long): Map<String, Float> {
         val prefix = "$id:"

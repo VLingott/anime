@@ -89,6 +89,7 @@ internal class MpvEngine(
     startMs: Long,
     private val widgetWidth: Int,
     private val widgetHeight: Int,
+    private val initialResolutions: List<PlayerResolution> = emptyList(),
     private val onFrame: (Image) -> Unit,
     private val onProgress: (Long, Long) -> Unit,
     private val onError: (String) -> Unit,
@@ -135,6 +136,7 @@ internal class MpvEngine(
     private var pendingFrame = false
     @Volatile private var pendingSeekMs = 0L
     private val startSeconds = (startMs / 1000.0).coerceAtLeast(0.0)
+    private var lastTrackList: String? = null
 
     private val recentFrames = ArrayDeque<Image>()
 
@@ -189,7 +191,11 @@ internal class MpvEngine(
 
         renderThread = Thread({ renderLoop() }, "mpv-render").apply { isDaemon = true }.also { it.start() }
         eventThread = Thread({ eventLoop() }, "mpv-events").apply { isDaemon = true }.also { it.start() }
-        Thread({ loadResolutions() }, "mpv-resolutions").apply { isDaemon = true }.start()
+        if (initialResolutions.isEmpty()) {
+            Thread({ loadResolutions() }, "mpv-resolutions").apply { isDaemon = true }.start()
+        } else {
+            resolutions = listOf(PlayerResolution("auto", "Auto", selected = true)) + initialResolutions
+        }
     }
 
     private fun setOption(name: String, value: String) {
@@ -372,48 +378,48 @@ internal class MpvEngine(
 
     private fun updateTracks() {
         val json = getProperty("track-list") ?: return
-        val list = runCatching {
-            Json.parseToJsonElement(json).jsonArray.mapNotNull { element ->
-                val o = element.jsonObject
-                if (o["type"]?.jsonPrimitive?.contentOrNull != "audio") return@mapNotNull null
-                val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val language = o["lang"]?.jsonPrimitive?.contentOrNull
-                val title = o["title"]?.jsonPrimitive?.contentOrNull
-                val codec = o["codec"]?.jsonPrimitive?.contentOrNull?.uppercase()
-                val channels = o["channels"]?.jsonPrimitive?.contentOrNull
-                val label = languageName(language) ?: title ?: "Track $id"
-                val detail = listOfNotNull(codec, channels?.let { "${it}ch" }).joinToString(" ").ifBlank { null }
-                PlayerAudioTrack(
-                    id = id,
-                    label = label,
-                    detail = detail,
-                    selected = o["selected"]?.jsonPrimitive?.booleanOrNull == true,
-                )
-            }
-        }.getOrNull() ?: return
+        if (json == lastTrackList) return
+        lastTrackList = json
+        val elements = runCatching { Json.parseToJsonElement(json).jsonArray }.getOrNull() ?: return
 
-        if (list != audioTracks) {
-            audioTracks = list
+        val audio = elements.mapNotNull { element ->
+            val o = element.jsonObject
+            if (o["type"]?.jsonPrimitive?.contentOrNull != "audio") return@mapNotNull null
+            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val language = o["lang"]?.jsonPrimitive?.contentOrNull
+            val title = o["title"]?.jsonPrimitive?.contentOrNull
+            val codec = o["codec"]?.jsonPrimitive?.contentOrNull?.uppercase()
+            val channels = o["channels"]?.jsonPrimitive?.contentOrNull
+            val label = languageName(language) ?: title ?: "Track $id"
+            val detail = listOfNotNull(codec, channels?.let { "${it}ch" }).joinToString(" ").ifBlank { null }
+            PlayerAudioTrack(
+                id = id,
+                label = label,
+                detail = detail,
+                selected = o["selected"]?.jsonPrimitive?.booleanOrNull == true,
+            )
         }
-        activeAudioId = list.firstOrNull { it.selected }?.id
 
-        val subs = runCatching {
-            Json.parseToJsonElement(json).jsonArray.mapNotNull { element ->
-                val o = element.jsonObject
-                if (o["type"]?.jsonPrimitive?.contentOrNull != "sub") return@mapNotNull null
-                val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val language = o["lang"]?.jsonPrimitive?.contentOrNull
-                val title = o["title"]?.jsonPrimitive?.contentOrNull
-                val codec = o["codec"]?.jsonPrimitive?.contentOrNull?.uppercase()
-                PlayerSubtitleTrack(
-                    id = id,
-                    label = languageName(language) ?: title ?: "Subtitle " + id,
-                    detail = codec,
-                    selected = o["selected"]?.jsonPrimitive?.booleanOrNull == true,
-                    forced = o["forced"]?.jsonPrimitive?.booleanOrNull == true,
-                )
-            }
-        }.getOrNull() ?: emptyList()
+        if (audio != audioTracks) {
+            audioTracks = audio
+        }
+        activeAudioId = audio.firstOrNull { it.selected }?.id
+
+        val subs = elements.mapNotNull { element ->
+            val o = element.jsonObject
+            if (o["type"]?.jsonPrimitive?.contentOrNull != "sub") return@mapNotNull null
+            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val language = o["lang"]?.jsonPrimitive?.contentOrNull
+            val title = o["title"]?.jsonPrimitive?.contentOrNull
+            val codec = o["codec"]?.jsonPrimitive?.contentOrNull?.uppercase()
+            PlayerSubtitleTrack(
+                id = id,
+                label = languageName(language) ?: title ?: "Subtitle " + id,
+                detail = codec,
+                selected = o["selected"]?.jsonPrimitive?.booleanOrNull == true,
+                forced = o["forced"]?.jsonPrimitive?.booleanOrNull == true,
+            )
+        }
         if (subs != subtitleTracks) subtitleTracks = subs
         activeSubtitleId = subs.firstOrNull { it.selected }?.id
     }
@@ -444,27 +450,9 @@ internal class MpvEngine(
             if (attempt == 0) Thread.sleep(1_500)
         }
         val body = text ?: return
-        if (!body.contains("#EXT-X-STREAM-INF")) return
-
-        val found = LinkedHashMap<String, String>()
-        var bandwidth: Long? = null
-        var label: String? = null
-        for (line in body.lineSequence()) {
-            if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull()
-                label = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)?.groupValues?.get(2)?.let { it + "p" }
-            } else if (line.isNotBlank() && !line.startsWith("#") && bandwidth != null) {
-                val id = bandwidth.toString()
-                found[id] = label ?: ((bandwidth ?: 0L) / 1000).toString() + " kbps"
-                bandwidth = null
-                label = null
-            }
-        }
-        if (found.isEmpty()) return
-        val options = ArrayList<PlayerResolution>(found.size + 1)
-        options += PlayerResolution("auto", "Auto", selected = true)
-        found.forEach { (id, quality) -> options += PlayerResolution(id, quality) }
-        resolutions = options
+        val options = parseStreamVariants(body)
+        if (options.isEmpty()) return
+        resolutions = listOf(PlayerResolution("auto", "Auto", selected = true)) + options
     }
 
     override fun selectResolution(id: String) {

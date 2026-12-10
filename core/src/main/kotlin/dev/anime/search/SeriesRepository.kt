@@ -15,6 +15,12 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+private const val REFRESH_WINDOW_MS = 2 * 60_000L
+private val seasonNameMarker = Regex(
+    "(?i)\\b(\\d+(st|nd|rd|th)\\s+season|season\\s+\\d+|part\\s+\\d+|cour\\s+\\d+)\\b",
+)
 
 @Serializable
 private data class CachedSeries(
@@ -36,6 +42,7 @@ class SeriesRepository(
     private val disk = cacheDir?.let { DiskCache(File(it, "series-v6"), 32L * 1024 * 1024) }
     private val json = Json { ignoreUnknownKeys = true }
     private val locks = java.util.concurrent.ConcurrentHashMap<Long, Mutex>()
+    private val fetchedAt = ConcurrentHashMap<Long, Long>()
 
     fun peek(id: Long): SeriesView? {
         cache.get(id)?.let { return it }
@@ -49,9 +56,9 @@ class SeriesRepository(
     }
 
     suspend fun load(id: Long, ctx: SourceContext, refresh: Boolean = false): SeriesView? {
-        if (!refresh) peek(id)?.let { return it }
+        if (!refresh || recentlyFetched(id)) peek(id)?.let { return it }
         return locks.getOrPut(id) { Mutex() }.withLock {
-            if (!refresh) peek(id)?.let { return@withLock it }
+            if (!refresh || recentlyFetched(id)) peek(id)?.let { return@withLock it }
             val detail = details.byId(id.toString()) ?: return@withLock null
             val seasons = if (detail.format != "MOVIE") {
                 val names = listOfNotNull(detail.title?.romaji, detail.title?.english, detail.title?.native) + detail.synonyms
@@ -59,7 +66,7 @@ class SeriesRepository(
                     listOf(
                         name,
                         name.substringBefore(':').trim(),
-                        name.replace(Regex("(?i)\\b(\\d+(st|nd|rd|th)\\s+season|season\\s+\\d+|part\\s+\\d+|cour\\s+\\d+)\\b"), " ").trim(),
+                        name.replace(seasonNameMarker, " ").trim(),
                     )
                 }.filter { it.length >= 2 }.distinctBy { it.lowercase() }
                 var show = tvmaze.findShow(searchNames, detail.seasonYear, ctx)
@@ -84,12 +91,16 @@ class SeriesRepository(
 
             val view = SeriesView(detail, seasons)
             if (seasons.isNotEmpty() || detail.format == "MOVIE") {
+                fetchedAt[id] = System.currentTimeMillis()
                 cache.put(id, view)
                 disk?.write(id.toString(), json.encodeToString(CachedSeries(detail, seasons)))
             }
             view
         }
     }
+
+    private fun recentlyFetched(id: Long): Boolean =
+        System.currentTimeMillis() - (fetchedAt[id] ?: 0L) < REFRESH_WINDOW_MS
 
     private fun selectSeasons(
         detail: DetailResult,

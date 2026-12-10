@@ -14,9 +14,13 @@ import dev.anime.store.str
 import dev.anime.util.AppLog
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import java.net.URLEncoder
 import kotlin.math.abs
+
+private const val TVMAZE_SEARCH_PERMITS = 4
 
 class TvmazeEpisodesSource : StreamSource {
     override val id = "tvmaze-episodes"
@@ -24,6 +28,7 @@ class TvmazeEpisodesSource : StreamSource {
     override val baseUrl = "https://www.tvmaze.com"
     override val kind = "stream"
     override val strictTitles = true
+    private val searchGate = Semaphore(TVMAZE_SEARCH_PERMITS)
 
     override suspend fun search(query: String, ctx: SourceContext): List<StreamHit> {
         if (query.isBlank()) return emptyList()
@@ -91,29 +96,30 @@ class TvmazeEpisodesSource : StreamSource {
         return show.anime && !other.show.anime
     }
 
-    private suspend fun searchShows(query: String, ctx: SourceContext): List<TvmazeShow> {
-        val res = ctx.http.get(
-            "https://api.tvmaze.com/search/shows?q=" + URLEncoder.encode(query.take(80), Charsets.UTF_8),
-        )
-        if (res.status.value != 200) {
-            AppLog.w("tvmaze", "Show search returned HTTP ${res.status.value} for \"$query\"")
-            return emptyList()
-        }
-        val body = runCatching { Json.parseToJsonElement(res.bodyAsText()).arr() }
-            .onFailure { AppLog.w("tvmaze", "Invalid show search response for \"$query\"", it) }
-            .getOrNull() ?: return emptyList()
-        return body.orEmpty().mapNotNull { el ->
-            val s = el.obj()?.get("show")?.obj() ?: return@mapNotNull null
-            val genres = s["genres"]?.arr().orEmpty().mapNotNull { g -> g.str() }
-            TvmazeShow(
-                id = s["id"]?.str() ?: return@mapNotNull null,
-                name = s["name"]?.str().orEmpty(),
-                year = s["premiered"]?.str()?.take(4)?.toIntOrNull(),
-                image = s["image"]?.obj()?.get("medium")?.str(),
-                anime = genres.any { it.equals("Anime", ignoreCase = true) },
+    private suspend fun searchShows(query: String, ctx: SourceContext): List<TvmazeShow> =
+        searchGate.withPermit {
+            val res = ctx.http.get(
+                "https://api.tvmaze.com/search/shows?q=" + URLEncoder.encode(query.take(80), Charsets.UTF_8),
             )
+            if (res.status.value != 200) {
+                AppLog.w("tvmaze", "Show search returned HTTP ${res.status.value} for \"$query\"")
+                return@withPermit emptyList()
+            }
+            val body = runCatching { Json.parseToJsonElement(res.bodyAsText()).arr() }
+                .onFailure { AppLog.w("tvmaze", "Invalid show search response for \"$query\"", it) }
+                .getOrNull() ?: return@withPermit emptyList()
+            body.orEmpty().mapNotNull { el ->
+                val s = el.obj()?.get("show")?.obj() ?: return@mapNotNull null
+                val genres = s["genres"]?.arr().orEmpty().mapNotNull { g -> g.str() }
+                TvmazeShow(
+                    id = s["id"]?.str() ?: return@mapNotNull null,
+                    name = s["name"]?.str().orEmpty(),
+                    year = s["premiered"]?.str()?.take(4)?.toIntOrNull(),
+                    image = s["image"]?.obj()?.get("medium")?.str(),
+                    anime = genres.any { it.equals("Anime", ignoreCase = true) },
+                )
+            }
         }
-    }
 
     suspend fun episodes(showId: String, ctx: SourceContext): List<TvmazeEpisode> =
         runCatching {

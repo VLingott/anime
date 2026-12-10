@@ -18,12 +18,7 @@ import kotlinx.serialization.json.Json
 import org.jsoup.Jsoup
 import java.net.URI
 import java.net.URLEncoder
-import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
-import javax.crypto.Mac
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * AniKoto playback provider (anikototv.bz).
@@ -32,12 +27,12 @@ import javax.crypto.spec.SecretKeySpec
  * embeds either point at MegaPlay (`/stream/getSources`, AES-encrypted master
  * playlist) or at a page with a direct playlist, which VoeDecoder covers.
  */
-class AniKotoProvider : PlaybackProvider {
+open class AniKotoProvider : PlaybackProvider {
     override val id = "anikoto"
     override val name = "AniKoto"
     override val priority = 20
 
-    private val base = System.getenv("ANIKOTO_BASE")?.trim()?.trimEnd('/')
+    protected open val base = System.getenv("ANIKOTO_BASE")?.trim()?.trimEnd('/')
         ?.takeIf { it.startsWith("http") }
         ?: BASE
 
@@ -79,7 +74,7 @@ class AniKotoProvider : PlaybackProvider {
         return emptyList()
     }
 
-    private data class Show(val title: String, val titleJp: String?, val url: String)
+    protected data class Show(val title: String, val titleJp: String?, val url: String)
 
     private data class Episode(
         val id: String,
@@ -88,7 +83,7 @@ class AniKotoProvider : PlaybackProvider {
         val title: String?,
     )
 
-    private data class Server(val linkId: String, val name: String, val type: String)
+    protected data class Server(val linkId: String, val name: String, val type: String)
 
     private suspend fun showFor(detail: DetailResult, ctx: SourceContext): Show? {
         showCache[detail.id]?.let { return it }
@@ -111,7 +106,7 @@ class AniKotoProvider : PlaybackProvider {
         return best?.first?.also { showCache[detail.id] = it }
     }
 
-    private suspend fun search(query: String, ctx: SourceContext): List<Show> {
+    protected open suspend fun search(query: String, ctx: SourceContext): List<Show> {
         val text = fetch("$base/ajax/anime/search?keyword=" + URLEncoder.encode(query, Charsets.UTF_8), ctx, referer = "$base/")
             ?: return emptyList()
         val html = runCatching {
@@ -163,9 +158,7 @@ class AniKotoProvider : PlaybackProvider {
 
     private suspend fun episodes(show: Show, ctx: SourceContext): List<Episode>? {
         episodeCache[show.url]?.let { return it }
-        val page = fetch(show.url, ctx, referer = "$base/") ?: return null
-        val animeId = Jsoup.parse(page).selectFirst("#watch-main")?.attr("data-id")?.trim()
-            ?.takeIf { it.isNotEmpty() } ?: return null
+        val animeId = animeId(show, ctx) ?: return null
 
         val text = fetch("$base/ajax/episode/list/$animeId", ctx, referer = show.url) ?: return null
         val html = runCatching {
@@ -174,21 +167,32 @@ class AniKotoProvider : PlaybackProvider {
             .getOrNull() ?: return null
 
         val list = runCatching {
-            Jsoup.parseBodyFragment(html, base).select("a[data-num]").mapNotNull { anchor ->
-                val number = anchor.attr("data-num").toIntOrNull() ?: return@mapNotNull null
+            Jsoup.parseBodyFragment(html, base).select("a[data-num], a[data-slug]").mapNotNull { anchor ->
+                val number = anchor.attr("data-num").toIntOrNull()
+                    ?: anchor.attr("data-slug").toIntOrNull()
+                    ?: anchor.text().trim().toIntOrNull()
+                    ?: return@mapNotNull null
                 Episode(
                     id = anchor.attr("data-id"),
                     number = number,
                     ids = anchor.attr("data-ids"),
-                    title = anchor.selectFirst(".d-title")?.text()?.trim()?.takeIf { it.isNotEmpty() },
+                    title = (anchor.selectFirst(".d-title")?.text() ?: anchor.attr("title"))
+                        .trim().takeIf { it.isNotEmpty() },
                 )
-            }
+            }.distinctBy { it.number }
         }.onFailure { AppLog.w("anikoto", "Episode list unreadable for ${show.url}", it) }
             .getOrDefault(emptyList())
 
         if (list.isEmpty()) return null
         episodeCache[show.url] = list
         return list
+    }
+
+    /** Site-specific lookup of the numeric anime id used by the ajax endpoints. */
+    protected open suspend fun animeId(show: Show, ctx: SourceContext): String? {
+        val page = fetch(show.url, ctx, referer = "$base/") ?: return null
+        return Jsoup.parse(page).selectFirst("#watch-main")?.attr("data-id")?.trim()
+            ?.takeIf { it.isNotEmpty() }
     }
 
     private fun pickEpisode(
@@ -213,22 +217,24 @@ class AniKotoProvider : PlaybackProvider {
             Json.parseToJsonElement(text).obj()?.get("result")?.str()
         }.onFailure { AppLog.w("anikoto", "Invalid server list response", it) }
             .getOrNull() ?: return emptyList()
-
-        return runCatching {
-            val doc = Jsoup.parseBodyFragment(html, base)
-            doc.select("div.servers > div.type").flatMap { group ->
-                val type = group.attr("data-type").ifBlank {
-                    if (group.selectFirst("label")?.text()?.contains("DUB", true) == true) "dub" else "sub"
-                }
-                group.select("li[data-link-id]").mapNotNull { item ->
-                    val linkId = item.attr("data-link-id").trim()
-                    if (linkId.isEmpty()) return@mapNotNull null
-                    Server(linkId = linkId, name = item.text().trim(), type = type)
-                }
-            }
-        }.onFailure { AppLog.w("anikoto", "Server list unreadable", it) }
-            .getOrDefault(emptyList())
+        return parseServers(html)
     }
+
+    /** Sites in this family disagree only on the server-list markup. */
+    protected open fun parseServers(html: String): List<Server> = runCatching {
+        val doc = Jsoup.parseBodyFragment(html, base)
+        doc.select("div.servers > div.type").flatMap { group ->
+            val type = group.attr("data-type").ifBlank {
+                if (group.selectFirst("label")?.text()?.contains("DUB", true) == true) "dub" else "sub"
+            }
+            group.select("li[data-link-id]").mapNotNull { item ->
+                val linkId = item.attr("data-link-id").trim()
+                if (linkId.isEmpty()) return@mapNotNull null
+                Server(linkId = linkId, name = item.text().trim(), type = type)
+            }
+        }
+    }.onFailure { AppLog.w("anikoto", "Server list unreadable", it) }
+        .getOrDefault(emptyList())
 
     private suspend fun resolveServer(server: Server, type: String, ctx: SourceContext): PlaySource? {
         val text = fetch(
@@ -255,75 +261,14 @@ class AniKotoProvider : PlaybackProvider {
         if (url.contains(".m3u8", true)) return url
         val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
         if (url.contains("/stream/", true) || host.contains("megaplay") || host.contains("vidtube")) {
-            return megaPlay(url, ctx)
+            return MegaPlay.resolve(url, ctx, "$base/")
         }
         val html = fetch(url, ctx, referer = "$base/") ?: return null
         VoeDecoder.decodePage(html)?.let { return it }
         return VoeDecoder.findM3u8(html)
     }
 
-    private suspend fun megaPlay(embedUrl: String, ctx: SourceContext): String? {
-        val page = fetch(embedUrl, ctx, referer = "$base/") ?: return null
-        val mediaId = Regex("""data-id=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(page)
-            ?.groupValues?.get(1)?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: Regex("""File\s+(\d+)""", RegexOption.IGNORE_CASE).find(page)?.groupValues?.get(1)
-            ?: return null
-
-        val uri = runCatching { URI(embedUrl) }.getOrNull() ?: return null
-        val sourceUrl = "${uri.scheme}://${uri.host}/stream/getSources?id=" +
-            URLEncoder.encode(mediaId, Charsets.UTF_8) + "&st=other" +
-            (Regex("""[?&]s=([^&]+)""").find(embedUrl)?.let { "&s=" + it.groupValues[1] }.orEmpty())
-
-        val text = fetch(sourceUrl, ctx, referer = embedUrl) ?: return null
-        val obj = runCatching { Json.parseToJsonElement(text).obj() }.getOrNull() ?: return null
-        val decrypted = obj["enc"]?.str()?.let(::decryptMegaPlay)
-        val direct = obj["sources"]?.str()?.takeIf { it.startsWith("http") }
-        val playlist = decrypted ?: direct ?: return null
-        return signToken(playlist)
-    }
-
-    private fun decryptMegaPlay(enc: String): String? = runCatching {
-        val key = ByteArray(32).also { target ->
-            MEGAPLAY_KEY.toByteArray(Charsets.UTF_8).copyInto(target, endIndex = 16)
-        }
-        val blob = Base64.getDecoder().decode(
-            enc.trim().replace('-', '+').replace('_', '/') +
-                "=".repeat((4 - enc.trim().replace('-', '+').replace('_', '/').length % 4) % 4),
-        )
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            SecretKeySpec(key, "AES"),
-            IvParameterSpec(MEGAPLAY_IV.toByteArray(Charsets.UTF_8)),
-        )
-        val json = String(cipher.doFinal(blob), Charsets.UTF_8)
-        Regex(""""file"\s*:\s*"([^"]+)"""").find(json)?.groupValues?.get(1)
-            ?.replace("\\/", "/")
-            ?.takeIf { it.startsWith("http") }
-    }.onFailure { AppLog.w("anikoto", "MegaPlay payload decrypt failed", it) }
-        .getOrNull()
-
-    /** Newer MegaPlay CDNs require a short-lived HMAC token on the playlist. */
-    private fun signToken(m3u8: String): String {
-        if (m3u8.contains("token=", true)) return m3u8
-        val match = Regex("""/([a-f0-9]{32})/([a-f0-9]{32})/""", RegexOption.IGNORE_CASE).find(m3u8)
-            ?: return m3u8
-        return runCatching {
-            val pathKey = match.groupValues[1].lowercase() + "/" + match.groupValues[2].lowercase()
-            val expiry = System.currentTimeMillis() / 1000 + 86_400
-            val payload = "$expiry|$pathKey"
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(MEGAPLAY_TOKEN_SECRET.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-            val encoder = Base64.getUrlEncoder().withoutPadding()
-            val signature = encoder.encodeToString(mac.doFinal(payload.toByteArray(Charsets.UTF_8)))
-            val payloadB64 = encoder.encodeToString(payload.toByteArray(Charsets.UTF_8))
-            val token = "$payloadB64.$signature"
-            m3u8 + (if (m3u8.contains('?')) "&" else "?") + "token=" + URLEncoder.encode(token, Charsets.UTF_8)
-        }.getOrDefault(m3u8)
-    }
-
-    private suspend fun fetch(url: String, ctx: SourceContext, referer: String): String? = runCatching {
+    protected suspend fun fetch(url: String, ctx: SourceContext, referer: String): String? = runCatching {
         ctx.http.get(url) {
             header(HttpHeaders.UserAgent, UA)
             header(HttpHeaders.Accept, "*/*")
@@ -351,8 +296,5 @@ class AniKotoProvider : PlaybackProvider {
         const val BASE = "https://anikototv.bz"
         const val UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        const val MEGAPLAY_KEY = "i?LMTAx0Q6,:}50U"
-        const val MEGAPLAY_IV = "W0;27ToaUpl_P%'c"
-        const val MEGAPLAY_TOKEN_SECRET = "MpCdnT0k3n!9f2K#xQ7vL5mR8wN1pY4s"
     }
 }
