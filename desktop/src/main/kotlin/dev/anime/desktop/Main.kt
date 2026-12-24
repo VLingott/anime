@@ -179,6 +179,18 @@ private object DesktopProgress : dev.anime.ui.ProgressStore {
     override fun saveDefaultAudioLanguage(value: String) = Progress.saveDefaultAudioLanguage(value)
     override fun hideAdultContent() = Progress.hideAdultContent()
     override fun saveHideAdultContent(value: Boolean) = Progress.saveHideAdultContent(value)
+    override fun disabledProviders() = Progress.disabledProviders()
+    override fun saveDisabledProviders(value: Set<String>) = Progress.saveDisabledProviders(value)
+    override fun autoplayNext() = Progress.autoplayNext()
+    override fun saveAutoplayNext(value: Boolean) = Progress.saveAutoplayNext(value)
+    override fun subtitleSize() = Progress.subtitleSize()
+    override fun saveSubtitleSize(value: Int) = Progress.saveSubtitleSize(value)
+    override fun onlineSubtitles() = Progress.onlineSubtitles()
+    override fun saveOnlineSubtitles(value: Boolean) = Progress.saveOnlineSubtitles(value)
+    override fun subtitleLanguage() = Progress.subtitleLanguage()
+    override fun saveSubtitleLanguage(value: String) = Progress.saveSubtitleLanguage(value)
+    override fun subtitlesEnabled(id: Long) = Progress.subtitlesEnabled(id)
+    override fun saveSubtitlesEnabled(id: Long, value: Boolean) = Progress.saveSubtitlesEnabled(id, value)
 }
 
 private object DesktopImages : ImageHost {
