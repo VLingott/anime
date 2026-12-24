@@ -191,6 +191,9 @@ internal fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text("Continue watching", style = type.titleLarge, modifier = Modifier.weight(1f))
+                            if (LocalTv.current) {
+                                Text("Hold OK for options", color = Palette.Muted, style = type.labelMedium, modifier = Modifier.padding(end = 16.dp))
+                            }
                             SortMenu(HomeSort.entries.map { it to it.label }, sort) { sort = it }
                         }
                     }
@@ -230,7 +233,8 @@ private fun Featured(
     onRemove: () -> Unit,
 ) {
     val wide = LocalWide.current
-    Box(Modifier.bleed(side).height(if (wide) 440.dp else 460.dp)) {
+    val height = if (LocalTv.current) 380.dp else if (wide) 440.dp else 460.dp
+    Box(Modifier.bleed(side).height(height)) {
         deps.images.Image(
             if (wide) entry.banner ?: entry.cover else entry.cover ?: entry.banner,
             Modifier.fillMaxSize(),
@@ -276,12 +280,13 @@ private fun Featured(
                     entry.timeLeft?.let { Text(it, color = Palette.Soft, style = type.labelMedium) }
                 }
             }
-            Row(Modifier.padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.revealsAbove(height).padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 AppButton(
                     if (entry.fraction != null) "Resume" else "Play",
+                    Modifier.remembersFocus("series-${entry.recent.id}").remembersFocus("resume", first = true),
                     kind = ButtonKind.Primary, icon = AppIcons.Play, large = true, onClick = onResume,
                 )
-                AppButton("Episodes", icon = AppIcons.Info, large = true, onClick = onOpen)
+                AppButton("Episodes", Modifier.remembersFocus("episodes"), icon = AppIcons.Info, large = true, onClick = onOpen)
                 AppIconButton(AppIcons.Close, "Remove from history", size = 48.dp, onClick = onRemove)
             }
         }
@@ -292,12 +297,25 @@ private fun Featured(
 private fun RecentCard(deps: Deps, entry: RecentEntry, onResume: () -> Unit, onOpen: () -> Unit, onRemove: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val tv = LocalTv.current
+    var choosing by remember { mutableStateOf(false) }
+    if (choosing) {
+        OptionsDialog(
+            entry.title,
+            listOf(
+                Option("Resume ${entry.episodeLabel}", AppIcons.Play, run = onResume),
+                Option("Episodes", AppIcons.Info, run = onOpen),
+                Option("Remove from history", AppIcons.Close, danger = true, run = onRemove),
+            ),
+        ) { choosing = false }
+    }
     Column(
-        Modifier.hoverable(interaction).pressable(
+        Modifier.remembersFocus("series-${entry.recent.id}").hoverable(interaction).pressable(
             Shapes.Image,
             label = "Resume",
-            longClickLabel = "Remove from history",
-            onLongClick = onRemove,
+            inset = true,
+            longClickLabel = if (tv) "Options" else "Remove from history",
+            onLongClick = if (tv) ({ choosing = true }) else onRemove,
             onClick = onResume,
         ),
     ) {

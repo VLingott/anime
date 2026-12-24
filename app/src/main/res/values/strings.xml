@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remote_button_service">Disney+ button opens Anime</string>
+    <string name="remote_button_service_description">Opens Anime when the Disney+ button on the Fire TV remote opens the Disney+ page in the Amazon Appstore. Only looks at the Appstore.</string>
+</resources>

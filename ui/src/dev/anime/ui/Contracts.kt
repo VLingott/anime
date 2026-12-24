@@ -188,6 +188,7 @@ data class Deps(
     val clearCache: () -> Unit = {},
     val cacheBytes: () -> Long = { 0L },
     val fontFamily: FontFamily = FontFamily.Default,
+    val tv: Boolean = false,
 )
 
 data class SearchFilters(

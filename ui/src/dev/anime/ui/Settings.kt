@@ -34,6 +34,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -67,23 +71,30 @@ internal fun SettingsScreen(
     deps.back.Back { if (opened != null && !wide) opened = null else onBack() }
     val page: @Composable (SettingsPage) -> Unit = { SettingsPageContent(it, deps, preferences, onHideAdult, onDownloads) }
 
+    val activeTab = remember { FocusRequester() }
+
     BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding()) {
         val side = gutter(maxWidth)
         if (wide) {
             Row(Modifier.fillMaxSize().padding(horizontal = side), horizontalArrangement = Arrangement.spacedBy(48.dp)) {
                 Column(
-                    Modifier.width(248.dp).verticalScroll(rememberScrollState()).padding(vertical = 28.dp),
+                    Modifier.focusZone(listOf(FocusDirection.Left, FocusDirection.Right)) { activeTab }
+                        .width(248.dp).verticalScroll(rememberScrollState()).padding(vertical = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     ScreenTitle("Settings", Modifier.padding(start = 14.dp, bottom = 16.dp))
                     SettingsPage.entries.forEach { entry ->
-                        PageTab(entry, active = entry == (opened ?: SettingsPage.PLAYBACK)) { opened = entry }
+                        val active = entry == (opened ?: SettingsPage.PLAYBACK)
+                        PageTab(
+                            entry, active,
+                            if (active) Modifier.remembersFocus("tab", first = true).focusRequester(activeTab) else Modifier,
+                        ) { opened = entry }
                     }
                 }
                 val current = opened ?: SettingsPage.PLAYBACK
                 androidx.compose.runtime.key(current) {
                     Column(
-                        Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 28.dp).widthIn(max = 760.dp),
+                        Modifier.weight(1f).focusZone(listOf(FocusDirection.Left)).verticalScroll(rememberScrollState()).padding(vertical = 28.dp).widthIn(max = 760.dp),
                     ) {
                         ScreenTitle(current.label, Modifier.padding(bottom = 16.dp))
                         page(current)
@@ -118,17 +129,24 @@ internal fun SettingsScreen(
 }
 
 @Composable
-private fun PageTab(page: SettingsPage, active: Boolean, onClick: () -> Unit) {
+private fun PageTab(page: SettingsPage, active: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val tv = LocalTv.current
+    var focused by remember { mutableStateOf(false) }
+    val filled = tv && focused
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 46.dp)
+        modifier.fillMaxWidth().heightIn(min = 46.dp)
             .semantics { selected = active }
-            .pressable(Shapes.Card, role = Role.Tab, onClick = onClick)
-            .background(if (active) Palette.Raised else Color.Transparent)
+            .onFocusChanged {
+                focused = it.isFocused
+                if (tv && it.isFocused && !active) onClick()
+            }
+            .pressable(Shapes.Card, role = Role.Tab, framed = !tv, onClick = onClick)
+            .background(if (filled) Palette.Ink else if (active && !tv) Palette.Raised else Color.Transparent)
             .padding(horizontal = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val color = if (active) Palette.Ink else Palette.Muted
+        val color = if (filled) Color.Black else if (active) Palette.Ink else Palette.Muted
         Icon(page.icon, null, Modifier.size(20.dp), tint = color)
         Text(page.label, color = color, style = type.titleSmall)
     }
@@ -170,9 +188,14 @@ private fun SettingsPageContent(
                 ) { preferences.autoplayNext = it }
             }
             if (LocalWide.current) {
-                Text("Keyboard shortcuts", style = type.titleLarge, modifier = Modifier.padding(top = 32.dp, bottom = 12.dp))
+                Text(if (LocalTv.current) "Remote" else "Keyboard shortcuts", style = type.titleLarge, modifier = Modifier.padding(top = 32.dp, bottom = 12.dp))
                 Group {
-                    val shortcuts = listOf(
+                    val shortcuts = if (LocalTv.current) listOf(
+                        "OK" to "Play or pause",
+                        "← →" to "Skip 10 seconds back or forward",
+                        "↑ ↓" to "Show the player controls",
+                        "Hold OK" to "More options on an episode or series",
+                    ) else listOf(
                         "Space" to "Play or pause",
                         "← →" to "Skip 10 seconds back or forward",
                         "F" to "Toggle fullscreen",
@@ -245,7 +268,7 @@ private fun SettingsPageContent(
             Group {
                 SettingRow("Version") { Text(deps.appVersion, color = Palette.Soft, style = type.bodyMedium) }
                 Divider()
-                SettingRow("Updates", status ?: "Update checks are limited to once per minute.") {
+                SettingRow("Updates", status ?: "Update checks are limited to once every 10 seconds.") {
                     AppButton("Check for updates", kind = ButtonKind.Primary) { deps.updateChecker.checkForUpdates(manual = true) }
                 }
             }
@@ -347,7 +370,7 @@ private fun SettingRow(title: String, hint: String? = null, modifier: Modifier =
 
 @Composable
 private fun ToggleSetting(title: String, hint: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
-    SettingRow(title, hint, Modifier.toggleable(checked, role = Role.Switch, onValueChange = onChange)) {
+    SettingRow(title, hint, Modifier.focusFrame(Shapes.Panel).toggleable(checked, role = Role.Switch, onValueChange = onChange)) {
         Switch(
             checked,
             onCheckedChange = null,

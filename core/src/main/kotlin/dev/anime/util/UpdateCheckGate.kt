@@ -1,7 +1,7 @@
 package dev.anime.util
 
 class UpdateCheckGate(
-    private val minIntervalMs: Long = 60_000L,
+    private val minIntervalMs: Long = 10_000L,
     private var lastCheckAt: Long = 0L,
     private var blockedUntil: Long = 0L,
     private val clock: () -> Long = System::currentTimeMillis,

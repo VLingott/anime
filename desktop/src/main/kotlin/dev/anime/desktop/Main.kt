@@ -426,7 +426,7 @@ private class DesktopUpdateChecker(private val currentVersion: String) : UpdateC
                 val message = if (allowed.github) {
                     "GitHub rate limit reached. " + retryText(allowed.retryAt)
                 } else {
-                    "Update checks are limited to once per minute. " + retryText(allowed.retryAt)
+                    "Update checks are limited to once every 10 seconds. " + retryText(allowed.retryAt)
                 }
                 statusFlow.value = message
                 stateFlow.value?.let { current ->
@@ -537,11 +537,15 @@ private class DesktopUpdateChecker(private val currentVersion: String) : UpdateC
             }.onFailure { error ->
                 AppLog.w("update", "Desktop update check failed", error)
                 statusFlow.value = "Update check failed."
-                stateFlow.value = dev.anime.ui.UpdateUiState(
-                    version = "",
-                    phase = dev.anime.ui.UpdatePhase.ERROR,
-                    error = error.message ?: "Could not check for updates.",
-                )
+                stateFlow.value = if (manual) {
+                    dev.anime.ui.UpdateUiState(
+                        version = "",
+                        phase = dev.anime.ui.UpdatePhase.ERROR,
+                        error = error.message ?: "Could not check for updates.",
+                    )
+                } else {
+                    null
+                }
             }
         }.apply { isDaemon = true; name = "anime-update-check" }.start()
     }

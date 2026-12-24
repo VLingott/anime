@@ -1,6 +1,7 @@
 package dev.anime.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
@@ -29,10 +30,16 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -41,6 +48,8 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.dp
+
+internal const val SKIP_MS = 10_000L
 
 @Composable
 internal fun PlayerControls(
@@ -61,13 +70,17 @@ internal fun PlayerControls(
     fullscreen: Boolean,
     onToggleFullscreen: (() -> Unit)?,
     onMenu: (Boolean) -> Unit,
+    scrubMs: Long?,
+    onSkip: (Long) -> Unit,
+    startOnSeekBar: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val seekBarFirst = remember { startOnSeekBar }
     var preview by remember { mutableStateOf<Float?>(null) }
     val duration = session.durationMs
     val shownFraction = preview
-        ?: if (duration > 0) (session.positionMs.toFloat() / duration).coerceIn(0f, 1f) else 0f
-    val shownPosition = preview?.takeIf { duration > 0 }?.let { (it * duration).toLong() } ?: session.positionMs
+        ?: if (duration > 0) ((scrubMs ?: session.positionMs).toFloat() / duration).coerceIn(0f, 1f) else 0f
+    val shownPosition = preview?.takeIf { duration > 0 }?.let { (it * duration).toLong() } ?: scrubMs ?: session.positionMs
 
     Column(modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 16.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -79,7 +92,9 @@ internal fun PlayerControls(
                     preview = null
                     if (duration > 0) session.seekTo((it * duration).toLong())
                 },
-                modifier = Modifier.weight(1f),
+                onSkip = onSkip,
+                onConfirm = session::playPause,
+                modifier = Modifier.weight(1f).grabFocus(seekBarFirst),
             )
             Text(formatTime(duration), color = Palette.Soft, style = type.labelMedium, maxLines = 1)
         }
@@ -91,12 +106,13 @@ internal fun PlayerControls(
             AppIconButton(
                 if (session.playing) AppIcons.Pause else AppIcons.Play,
                 if (session.playing) "Pause" else "Play",
+                Modifier.grabFocus(!seekBarFirst),
                 size = 48.dp,
                 active = true,
             ) { session.playPause() }
             Spacer(Modifier.width(4.dp))
-            ControlButton(AppIcons.Rewind, "Back 10 seconds") { session.seekTo((session.positionMs - 10_000).coerceAtLeast(0)) }
-            ControlButton(AppIcons.Forward, "Forward 10 seconds") { session.seekTo(session.positionMs + 10_000) }
+            ControlButton(AppIcons.Rewind, "Back 10 seconds") { onSkip(-SKIP_MS) }
+            ControlButton(AppIcons.Forward, "Forward 10 seconds") { onSkip(SKIP_MS) }
             Spacer(Modifier.weight(1f))
             AudioMenu(languages, onMenu, onSelectLanguage)
             SubtitleMenu(
@@ -133,7 +149,28 @@ private fun ControlButton(
 ) = AppIconButton(icon, label, container = Color.Transparent, tint = tint, onClick = onClick)
 
 @Composable
-private fun SeekBar(fraction: Float, onPreview: (Float) -> Unit, onSeek: (Float) -> Unit, modifier: Modifier) {
+private fun SeekBar(
+    fraction: Float,
+    onPreview: (Float) -> Unit,
+    onSeek: (Float) -> Unit,
+    onSkip: (Long) -> Unit,
+    onConfirm: () -> Unit,
+    modifier: Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val remote = if (!LocalTv.current) Modifier else Modifier
+        .onFocusChanged { focused = it.isFocused }
+        .onKeyEvent { event ->
+            val action: () -> Unit = when {
+                event.key == Key.DirectionLeft -> ({ onSkip(-SKIP_MS) })
+                event.key == Key.DirectionRight -> ({ onSkip(SKIP_MS) })
+                event.key.isConfirm -> onConfirm
+                else -> return@onKeyEvent false
+            }
+            if (event.type == KeyEventType.KeyDown) action()
+            true
+        }
+        .focusable()
     var widthPx by remember { mutableStateOf(1f) }
     var dragging by remember { mutableStateOf(false) }
     var lastFraction by remember { mutableStateOf(fraction) }
@@ -152,6 +189,7 @@ private fun SeekBar(fraction: Float, onPreview: (Float) -> Unit, onSeek: (Float)
                     true
                 }
             }
+            .then(remote)
             .hoverable(interaction)
             .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
             .pointerInput(Unit) {
@@ -179,7 +217,7 @@ private fun SeekBar(fraction: Float, onPreview: (Float) -> Unit, onSeek: (Float)
                 }
             },
     ) {
-        val engaged = hovered || dragging
+        val engaged = hovered || dragging || focused
         val track = (if (engaged) 6.dp else 4.dp).toPx()
         val y = (size.height - track) / 2f
         val radius = CornerRadius(track / 2f, track / 2f)
@@ -277,6 +315,7 @@ private fun SubtitleMenu(
                     colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Palette.Ink),
                 )
             },
+            modifier = Modifier.focusFrame(Shapes.Image),
             onClick = onToggleEnabled,
         )
         HorizontalDivider(color = Palette.Strong)
@@ -285,12 +324,12 @@ private fun SubtitleMenu(
         if (enabled) {
             HorizontalDivider(color = Palette.Strong)
             MenuNote("Track")
-            MenuOption("Off", active == null) {
+            MenuOption("Off", active == null, grab = false) {
                 close()
                 onSelect("off")
             }
             subtitles.forEach { track ->
-                MenuOption(listOfNotNull(track.label, track.detail).joinToString(" · "), track == active) {
+                MenuOption(listOfNotNull(track.label, track.detail).joinToString(" · "), track == active, grab = false) {
                     close()
                     onSelect(track.id)
                 }

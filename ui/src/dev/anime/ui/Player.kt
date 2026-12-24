@@ -26,19 +26,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -65,13 +61,18 @@ import dev.anime.model.SubtitleTrack
 import dev.anime.store.RecentSeries
 import dev.anime.util.AppLog
 import dev.anime.util.nextEpisode
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.math.abs
 
 private const val LANGUAGE_WAIT_MS = 5_000L
 private const val START_TIMEOUT_MS = 12_000L
@@ -88,7 +89,6 @@ internal fun PlayerOverlay(
 ) {
     val autoplayNext = preferences.autoplayNext
     val onlineSubtitles = preferences.onlineSubtitles
-    deps.back.Back { onClose() }
     var sources by remember(args) { mutableStateOf<List<PlaySource>>(emptyList()) }
     var index by remember(args) { mutableStateOf(-1) }
     var failedUrls by remember(args) { mutableStateOf<Set<String>>(emptySet()) }
@@ -109,6 +109,10 @@ internal fun PlayerOverlay(
     var playerError by remember(args) { mutableStateOf<String?>(null) }
     val inPictureInPicture by deps.player.pictureInPicture.collectAsState()
     val focus = remember { FocusRequester() }
+    val tv = LocalTv.current
+    var scrubMs by remember(args) { mutableStateOf<Long?>(null) }
+    var seekFirst by remember(args) { mutableStateOf(false) }
+    var swallowRelease by remember { mutableStateOf<Key?>(null) }
 
     val headerDetail = remember(args.id) { deps.core.series.peek(args.id)?.detail }
     val headerTitle = headerDetail?.let { displayTitle(it, preferences.titleLanguage) } ?: args.title
@@ -254,8 +258,24 @@ internal fun PlayerOverlay(
         }
     }
 
-    LaunchedEffect(args, controlsVisible, menuOpen) {
-        if (!menuOpen) runCatching { focus.requestFocus() }
+    val controlsHoldFocus = tv && (failed || upNextSeconds != null || controlsVisible && session != null && source != null)
+    LaunchedEffect(args, controlsVisible, menuOpen, controlsHoldFocus) {
+        if (!menuOpen && !controlsHoldFocus) runCatching { focus.requestFocus() }
+    }
+    val hideFirst = tv && controlsVisible && session?.playing == true && source != null && !failed
+    deps.back.Back { if (hideFirst) controlsVisible = false else onClose() }
+
+    fun skip(deltaMs: Long) {
+        val active = session ?: return
+        val end = active.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE
+        scrubMs = ((scrubMs ?: active.positionMs) + deltaMs).coerceIn(0L, end)
+        poke += 1
+    }
+    LaunchedEffect(scrubMs) {
+        val target = scrubMs ?: return@LaunchedEffect
+        delay(250)
+        session?.seekTo(target)
+        scrubMs = null
     }
     LaunchedEffect(inPictureInPicture) {
         if (inPictureInPicture) controlsVisible = false
@@ -400,7 +420,7 @@ internal fun PlayerOverlay(
 
     LaunchedEffect(poke, controlsVisible, session?.playing, menuOpen) {
         if (controlsVisible && !menuOpen && session?.playing == true) {
-            delay(2600)
+            delay(if (tv) 5_000 else 2_600)
             controlsVisible = false
         }
     }
@@ -425,19 +445,47 @@ internal fun PlayerOverlay(
             .focusRequester(focus)
             .focusable()
             .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (event.type != KeyEventType.KeyDown) {
+                    val swallow = event.key == swallowRelease
+                    if (swallow) swallowRelease = null
+                    return@onPreviewKeyEvent swallow
+                }
+                when (event.key) {
+                    Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause -> {
+                        session?.let {
+                            if (event.key == Key.MediaPlayPause || it.playing == (event.key == Key.MediaPause)) it.playPause()
+                        }
+                        poke += 1
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.MediaRewind -> { skip(-SKIP_MS); return@onPreviewKeyEvent true }
+                    Key.MediaFastForward -> { skip(SKIP_MS); return@onPreviewKeyEvent true }
+                }
+                if (tv) {
+                    if (failed || source == null || upNextSeconds != null) return@onPreviewKeyEvent false
+                    if (controlsVisible) {
+                        poke += 1
+                        return@onPreviewKeyEvent false
+                    }
+                    val sideways = event.key == Key.DirectionLeft || event.key == Key.DirectionRight
+                    when {
+                        sideways -> skip(if (event.key == Key.DirectionLeft) -SKIP_MS else SKIP_MS)
+                        event.key.isConfirm -> {
+                            session?.playPause()
+                            swallowRelease = event.key
+                        }
+                        event.key != Key.DirectionUp && event.key != Key.DirectionDown -> return@onPreviewKeyEvent false
+                    }
+                    seekFirst = sideways
+                    poke += 1
+                    return@onPreviewKeyEvent true
+                }
                 when (event.key) {
                     Key.F -> { toggleFullscreen(); true }
                     Key.Escape -> { onClose(); true }
                     Key.Spacebar -> { session?.playPause(); true }
-                    Key.DirectionRight -> {
-                        session?.let { it.seekTo(it.positionMs + 10_000) }
-                        true
-                    }
-                    Key.DirectionLeft -> {
-                        session?.let { it.seekTo((it.positionMs - 10_000).coerceAtLeast(0)) }
-                        true
-                    }
+                    Key.DirectionRight -> { skip(SKIP_MS); true }
+                    Key.DirectionLeft -> { skip(-SKIP_MS); true }
                     else -> false
                 }
             },
@@ -688,8 +736,11 @@ internal fun PlayerOverlay(
                                     }
                                 },
                                 fullscreen = fullscreen,
-                                onToggleFullscreen = toggleFullscreen.takeIf { deps.player.supportsFullscreen },
+                                onToggleFullscreen = toggleFullscreen.takeIf { deps.player.supportsFullscreen && !tv },
                                 onMenu = { menuOpen = it },
+                                scrubMs = scrubMs,
+                                onSkip = ::skip,
+                                startOnSeekBar = seekFirst,
                                 modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
@@ -755,7 +806,7 @@ private fun PlayerTopBar(label: String, episodeTitle: String, onClose: () -> Uni
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AppIconButton(AppIcons.Back, "Close player", onClick = onClose)
+        if (!LocalTv.current) AppIconButton(AppIcons.Back, "Close player", onClick = onClose)
         Column(Modifier.weight(1f)) {
             Text(episodeTitle, style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(label, color = Palette.Soft, style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -795,7 +846,7 @@ private fun UpNextCard(
                     onDragCancel = { drag = Offset.Zero },
                 )
             }
-            .pressable(Shapes.Panel, label = "Play next episode", onClick = onPlay)
+            .then(if (LocalTv.current) Modifier.clip(Shapes.Panel) else Modifier.pressable(Shapes.Panel, label = "Play next episode", onClick = onPlay))
             .background(Palette.Surface)
             .border(1.dp, Palette.Strong, Shapes.Panel)
             .padding(12.dp),
@@ -816,7 +867,7 @@ private fun UpNextCard(
         }
         Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AppButton("Dismiss", Modifier.weight(1f), onClick = onDismiss)
-            AppButton("Play now", Modifier.weight(1f), ButtonKind.Primary, AppIcons.Play, onClick = onPlay)
+            AppButton("Play now", Modifier.weight(1f).grabFocus(), ButtonKind.Primary, AppIcons.Play, onClick = onPlay)
         }
     }
 }

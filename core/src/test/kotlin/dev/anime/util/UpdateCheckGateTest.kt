@@ -7,19 +7,19 @@ import kotlin.test.assertNull
 
 class UpdateCheckGateTest {
     @Test
-    fun limitsChecksToOnePerMinute() {
+    fun limitsChecksToOneEveryTenSeconds() {
         var now = 1_000L
         val gate = UpdateCheckGate(clock = { now })
 
         val first = assertIs<UpdateCheckGate.Result.Allowed>(gate.tryAcquire())
         assertEquals(1_000L, first.at)
 
-        now = 60_999L
+        now = 10_999L
         val early = assertIs<UpdateCheckGate.Result.Denied>(gate.tryAcquire())
-        assertEquals(61_000L, early.retryAt)
+        assertEquals(11_000L, early.retryAt)
         assertEquals(false, early.github)
 
-        now = 61_000L
+        now = 11_000L
         assertIs<UpdateCheckGate.Result.Allowed>(gate.tryAcquire())
     }
 

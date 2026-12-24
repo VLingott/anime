@@ -1,23 +1,31 @@
 package dev.anime.app
 
 import android.app.Activity
-import android.content.Context
 import android.app.PictureInPictureParams
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.widget.Toast
 import android.net.Uri
-import android.util.Rational
-import android.util.TypedValue
-import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.util.Rational
+import android.util.TypedValue
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,7 +33,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -34,21 +41,20 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.datasource.DefaultDataSource
-import androidx.lifecycle.lifecycleScope
-import dev.anime.download.DownloadState
-import kotlinx.coroutines.flow.first
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -57,44 +63,44 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import androidx.activity.compose.BackHandler
-import androidx.core.content.FileProvider
+import dev.anime.cache.CacheManager
+import dev.anime.download.DownloadState
+import dev.anime.model.SubtitleTrack
+import dev.anime.store.FileRecentsStore
 import dev.anime.ui.App
 import dev.anime.ui.BackHost
 import dev.anime.ui.CoreHandles
-import dev.anime.model.SubtitleTrack
 import dev.anime.ui.Deps
 import dev.anime.ui.ImageHost
-import dev.anime.cache.CacheManager
-import dev.anime.store.FileRecentsStore
-import dev.anime.util.AppLog
 import dev.anime.ui.PlayerAudioTrack
-import dev.anime.ui.PlayerSubtitleTrack
-import dev.anime.ui.PlayerResolution
 import dev.anime.ui.PlayerHost
+import dev.anime.ui.PlayerResolution
 import dev.anime.ui.PlayerSession
+import dev.anime.ui.PlayerSubtitleTrack
 import dev.anime.ui.UpdateChecker
 import dev.anime.ui.UpdatePhase
 import dev.anime.ui.UpdateUiState
+import dev.anime.util.AppLog
 import dev.anime.util.GitHubRateLimit
 import dev.anime.util.UpdateCheckGate
 import dev.anime.util.isNewerVersion
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 class MainActivity : ComponentActivity() {
     private val playerHost by lazy { AndroidPlayerHost(this) }
@@ -129,6 +135,7 @@ class MainActivity : ComponentActivity() {
             .onFailure { AppLog.w("update", "Resume update check failed", it) }
     }
 
+    @OptIn(ExperimentalFoundationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -152,7 +159,28 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val deps = remember { androidDeps(this, updateChecker) }
-            App(deps)
+            LaunchedEffect(Unit) {
+                if (deps.tv) packageManager.setComponentEnabledSetting(
+                    ComponentName(this@MainActivity, RemoteButtonService::class.java),
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+            if (deps.tv) CompositionLocalProvider(LocalBringIntoViewSpec provides TvScroll) { App(deps) } else App(deps)
+        }
+    }
+}
+
+/** Scrolls only when the focused item is near an edge, and keeps a margin so the next row shows. */
+@OptIn(ExperimentalFoundationApi::class)
+private object TvScroll : BringIntoViewSpec {
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
+        if (size >= containerSize) return offset
+        val margin = minOf(containerSize * 0.12f, (containerSize - size) / 2)
+        return when {
+            offset < margin -> offset - margin
+            offset + size > containerSize - margin -> offset + size - containerSize + margin
+            else -> 0f
         }
     }
 }
@@ -179,6 +207,9 @@ private fun androidDeps(activity: MainActivity, updateChecker: AndroidUpdateChec
     appVersion = BuildConfig.VERSION_NAME,
     updateChecker = updateChecker,
     fontFamily = Inter,
+    tv = activity.packageManager.run {
+        hasSystemFeature(PackageManager.FEATURE_LEANBACK) || hasSystemFeature("amazon.hardware.fire_tv")
+    },
     clearCache = {
         CacheManager.clear(java.io.File(activity.filesDir, "anime-cache"))
     },
@@ -382,6 +413,8 @@ internal class AndroidPlayerHost(private val activity: Activity) : PlayerHost {
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = false
+                    isFocusable = false
+                    descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     subtitleView?.setStyle(
                         CaptionStyleCompat(
@@ -627,7 +660,7 @@ internal class AndroidUpdateChecker(
                 val message = if (allowed.github) {
                     "GitHub rate limit reached. " + retryText(allowed.retryAt)
                 } else {
-                    "Update checks are limited to once per minute. " + retryText(allowed.retryAt)
+                    "Update checks are limited to once every 10 seconds. " + retryText(allowed.retryAt)
                 }
                 statusFlow.value = message
                 stateFlow.value?.let { current ->
@@ -698,8 +731,9 @@ internal class AndroidUpdateChecker(
                     download.readTimeout = 30_000
                     download.setRequestProperty("User-Agent", "Anime/$currentVersion")
                     val total = download.contentLengthLong
+                    val partial = File(dir, apk.name + ".part")
                     download.inputStream.use { input ->
-                        apk.outputStream().use { output ->
+                        partial.outputStream().use { output ->
                             val buffer = ByteArray(64 * 1024)
                             var copied = 0L
                             while (true) {
@@ -717,6 +751,8 @@ internal class AndroidUpdateChecker(
                             }
                         }
                     }
+                    if (total > 0 && partial.length() != total) error("The update download was interrupted")
+                    check(partial.renameTo(apk)) { "Could not save the update" }
                 }
 
                 @Suppress("DEPRECATION")
@@ -761,11 +797,11 @@ internal class AndroidUpdateChecker(
             }.onFailure { error ->
                 AppLog.w("update", "Update check failed", error)
                 statusFlow.value = "Update check failed."
-                stateFlow.value = UpdateUiState(
-                    version = "",
-                    phase = UpdatePhase.ERROR,
-                    error = error.message ?: "Could not check for updates.",
-                )
+                stateFlow.value = if (manual) {
+                    UpdateUiState("", UpdatePhase.ERROR, error = error.message ?: "Could not check for updates.")
+                } else {
+                    null
+                }
             }
         }
     }

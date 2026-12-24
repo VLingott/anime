@@ -37,10 +37,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
@@ -112,7 +117,7 @@ fun App(deps: Deps) {
     LaunchedEffect(Unit) { deps.updateChecker.checkForUpdates() }
     AnimeTheme(deps.fontFamily) {
         Surface(Modifier.fillMaxSize(), color = Palette.Background, contentColor = Palette.Ink) {
-            var keyboardUse by remember { mutableStateOf(false) }
+            var keyboardUse by remember { mutableStateOf(deps.tv) }
             BoxWithConstraints(
                 Modifier.fillMaxSize()
                     .onPreviewKeyEvent {
@@ -122,7 +127,7 @@ fun App(deps: Deps) {
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
-                                if (awaitPointerEvent(PointerEventPass.Initial).type == PointerEventType.Press) keyboardUse = false
+                                if (awaitPointerEvent(PointerEventPass.Initial).type == PointerEventType.Press) keyboardUse = deps.tv
                             }
                         }
                     },
@@ -130,18 +135,26 @@ fun App(deps: Deps) {
                 CompositionLocalProvider(
                     LocalWide provides (maxWidth >= WideBreakpoint),
                     LocalKeyboardUse provides keyboardUse,
-                ) { AppContent(deps) }
+                    LocalTv provides deps.tv,
+                ) {
+                    AppContent(deps)
+                    UpdatePrompt(deps.updateChecker)
+                }
             }
         }
-        val updateState by deps.updateChecker.state.collectAsState()
-        updateState?.let { state ->
-            UpdateDialog(
-                state = state,
-                onInstall = deps.updateChecker::install,
-                onRetry = { deps.updateChecker.checkForUpdates(manual = true) },
-                onDismiss = deps.updateChecker::dismiss,
-            )
-        }
+    }
+}
+
+@Composable
+private fun UpdatePrompt(checker: UpdateChecker) {
+    val updateState by checker.state.collectAsState()
+    updateState?.let { state ->
+        UpdateDialog(
+            state = state,
+            onInstall = checker::install,
+            onRetry = { checker.checkForUpdates(manual = true) },
+            onDismiss = checker::dismiss,
+        )
     }
 }
 
@@ -154,6 +167,17 @@ private fun AppContent(deps: Deps) {
     var selected by rememberSaveable { mutableStateOf<Long?>(null) }
     var player by rememberSaveable(stateSaver = PlayerArgsSaver) { mutableStateOf<PlayerArgs?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
+    var visit by remember { mutableIntStateOf(0) }
+    val saved = rememberSaveableStateHolder()
+    val focusMemories = remember { HashMap<String, FocusMemory>() }
+    val screen = selected?.let { "series-$it" } ?: section.name
+
+    fun closeSeries() {
+        if (selected == null) return
+        saved.removeState(screen)
+        focusMemories.remove(screen)
+        selected = null
+    }
 
     val currentPlayer = player
     if (currentPlayer != null) {
@@ -169,7 +193,8 @@ private fun AppContent(deps: Deps) {
 
     fun search(next: SearchFilters) {
         filters = next
-        selected = null
+        closeSeries()
+        focusMemories.remove(Section.SEARCH.name)
         section = Section.SEARCH
     }
 
@@ -177,81 +202,87 @@ private fun AppContent(deps: Deps) {
         deps = deps,
         section = section,
         showBar = selected == null,
+        memory = focusMemories.getOrPut(screen) { FocusMemory() },
+        screen = screen,
+        visit = visit,
         onSection = {
-            selected = null
+            closeSeries()
             section = it
+            visit++
         },
     ) {
-        val open = selected
-        when {
-            open != null -> DetailScreen(
-                deps = deps,
-                id = open,
-                refreshTick = refreshTick,
-                preferences = preferences,
-                onBack = { selected = null },
-                onPlay = { player = it },
-                onGenre = { search(SearchFilters(genres = setOf(it))) },
-                onTag = { search(SearchFilters(tags = setOf(it))) },
-            )
-            section == Section.SEARCH -> SearchScreen(
-                deps = deps,
-                state = searchState,
-                filters = filters,
-                includeAdult = !preferences.hideAdult,
-                titleLanguage = preferences.titleLanguage,
-                onFilters = { filters = it },
-                onOpen = { selected = it },
-                onBack = { section = Section.HOME },
-            )
-            section == Section.DOWNLOADS -> DownloadsScreen(
-                deps = deps,
-                onBack = { section = Section.HOME },
-                onSearch = { section = Section.SEARCH },
-                onPlay = { item ->
-                    player = PlayerArgs(
-                        id = item.id,
-                        season = item.season,
-                        episode = item.episode,
-                        title = item.title,
-                        cover = item.cover,
-                        score = item.score,
-                        episodeTitle = item.episodeTitle,
-                        absoluteEpisode = item.absoluteEpisode,
-                    )
-                },
-            )
-            section == Section.SETTINGS -> SettingsScreen(
-                deps = deps,
-                preferences = preferences,
-                onHideAdult = { hide ->
-                    preferences.hideAdult = hide
-                    if (hide) filters = filters.withoutAdult()
-                },
-                onDownloads = { section = Section.DOWNLOADS },
-                onBack = { section = Section.HOME },
-            )
-            else -> HomeScreen(
-                deps = deps,
-                refreshTick = refreshTick,
-                titleLanguage = preferences.titleLanguage,
-                onSearch = { section = Section.SEARCH },
-                onOpen = { selected = it },
-                onResume = { recent ->
-                    val view = deps.core.series.peek(recent.id)
-                    player = PlayerArgs(
-                        id = recent.id,
-                        season = recent.season,
-                        episode = recent.episode,
-                        title = displayTitle(recent, preferences.titleLanguage, view?.detail),
-                        cover = recent.cover,
-                        score = recent.score,
-                        episodeTitle = recent.episodeTitle,
-                        absoluteEpisode = recent.absoluteEpisode
-                            ?: view?.seasons?.let { absoluteEpisodeIndex(it, recent.season, recent.episode) },
-                    )
-                },
-            )
+        saved.SaveableStateProvider(screen) {
+            val open = selected
+            when {
+                open != null -> DetailScreen(
+                    deps = deps,
+                    id = open,
+                    refreshTick = refreshTick,
+                    preferences = preferences,
+                    onBack = { closeSeries() },
+                    onPlay = { player = it },
+                    onGenre = { search(SearchFilters(genres = setOf(it))) },
+                    onTag = { search(SearchFilters(tags = setOf(it))) },
+                )
+                section == Section.SEARCH -> SearchScreen(
+                    deps = deps,
+                    state = searchState,
+                    filters = filters,
+                    includeAdult = !preferences.hideAdult,
+                    titleLanguage = preferences.titleLanguage,
+                    onFilters = { filters = it },
+                    onOpen = { selected = it },
+                    onBack = { section = Section.HOME },
+                )
+                section == Section.DOWNLOADS -> DownloadsScreen(
+                    deps = deps,
+                    onBack = { section = Section.HOME },
+                    onSearch = { section = Section.SEARCH },
+                    onPlay = { item ->
+                        player = PlayerArgs(
+                            id = item.id,
+                            season = item.season,
+                            episode = item.episode,
+                            title = item.title,
+                            cover = item.cover,
+                            score = item.score,
+                            episodeTitle = item.episodeTitle,
+                            absoluteEpisode = item.absoluteEpisode,
+                        )
+                    },
+                )
+                section == Section.SETTINGS -> SettingsScreen(
+                    deps = deps,
+                    preferences = preferences,
+                    onHideAdult = { hide ->
+                        preferences.hideAdult = hide
+                        if (hide) filters = filters.withoutAdult()
+                    },
+                    onDownloads = { section = Section.DOWNLOADS },
+                    onBack = { section = Section.HOME },
+                )
+                else -> HomeScreen(
+                    deps = deps,
+                    refreshTick = refreshTick,
+                    titleLanguage = preferences.titleLanguage,
+                    onSearch = { section = Section.SEARCH },
+                    onOpen = { selected = it },
+                    onResume = { recent ->
+                        val view = deps.core.series.peek(recent.id)
+                        player = PlayerArgs(
+                            id = recent.id,
+                            season = recent.season,
+                            episode = recent.episode,
+                            title = displayTitle(recent, preferences.titleLanguage, view?.detail),
+                            cover = recent.cover,
+                            score = recent.score,
+                            episodeTitle = recent.episodeTitle,
+                            absoluteEpisode = recent.absoluteEpisode
+                                ?: view?.seasons?.let { absoluteEpisodeIndex(it, recent.season, recent.episode) },
+                        )
+                    },
+                )
+            }
         }
     }
 }
@@ -266,18 +297,32 @@ private fun Shell(
     deps: Deps,
     section: Section,
     showBar: Boolean,
+    memory: FocusMemory,
+    screen: String,
+    visit: Int,
     onSection: (Section) -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val tv = LocalTv.current
+    val contentFocus = remember { FocusRequester() }
+    val activeSection = remember { FocusRequester() }
+    var inContent by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    if (tv) {
+        LaunchedEffect(screen, visit) { memory.settle(contentFocus) { inContent } }
+        LaunchedEffect(screen, focused) { if (!focused) memory.settle(contentFocus) { focused } }
+    }
+
     val pending by remember {
         deps.core.downloads.items.map { items -> items.count { it.state != DownloadState.DONE } }.distinctUntilChanged()
     }.collectAsState(0)
     fun badge(target: Section) = if (target == Section.DOWNLOADS) pending else 0
 
     if (LocalWide.current) {
-        Row(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxSize().onFocusChanged { focused = it.hasFocus }) {
             Column(
-                Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))
+                Modifier.focusZone(listOf(FocusDirection.Right)) { activeSection }
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))
                     .fillMaxHeight()
                     .width(92.dp)
                     .padding(vertical = 20.dp),
@@ -287,14 +332,20 @@ private fun Shell(
                 Icon(AppIcons.Mark, null, Modifier.padding(bottom = 18.dp).size(34.dp), tint = Color.Unspecified)
                 Section.entries.forEach { target ->
                     if (target == Section.SETTINGS) Spacer(Modifier.weight(1f))
-                    NavItem(target, target == section, badge(target), Modifier.width(80.dp)) { onSection(target) }
+                    NavItem(
+                        target, target == section, badge(target),
+                        Modifier.width(80.dp).then(if (target == section) Modifier.focusRequester(activeSection) else Modifier),
+                    ) { onSection(target) }
                 }
             }
             VerticalDivider(color = Palette.Line)
             Box(
                 Modifier.weight(1f).fillMaxHeight()
+                    .onFocusChanged { inContent = it.hasFocus }
+                    .focusRequester(contentFocus)
+                    .focusZone(listOf(FocusDirection.Left)) { memory.target() }
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.End)),
-            ) { content() }
+            ) { CompositionLocalProvider(LocalFocusMemory provides memory, content = content) }
         }
     } else {
         val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -314,9 +365,13 @@ private fun Shell(
 
 @Composable
 private fun NavItem(section: Section, active: Boolean, badge: Int, modifier: Modifier, onClick: () -> Unit) {
+    val tv = LocalTv.current
+    var focused by remember { mutableStateOf(false) }
+    val filled = if (tv) focused else active
     Column(
         modifier.semantics { selected = active }
-            .pressable(Shapes.Card, role = Role.Tab, onClick = onClick)
+            .onFocusChanged { focused = it.isFocused }
+            .pressable(Shapes.Card, role = Role.Tab, framed = !tv, onClick = onClick)
             .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -324,10 +379,10 @@ private fun NavItem(section: Section, active: Boolean, badge: Int, modifier: Mod
         Box {
             Box(
                 Modifier.width(52.dp).height(30.dp).clip(Shapes.Pill)
-                    .background(if (active) Palette.Ink else Color.Transparent),
+                    .background(if (filled) Palette.Ink else Color.Transparent),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(section.icon, null, Modifier.size(20.dp), tint = if (active) Color.Black else Palette.Soft)
+                Icon(section.icon, null, Modifier.size(20.dp), tint = if (filled) Color.Black else if (active) Palette.Ink else Palette.Muted)
             }
             if (badge > 0) Tag(
                     badge.toString(),
@@ -335,7 +390,7 @@ private fun NavItem(section: Section, active: Boolean, badge: Int, modifier: Mod
                         .background(Palette.Background, Shapes.Pill).padding(2.dp),
                 )
         }
-        Text(section.label, color = if (active) Palette.Ink else Palette.Muted, style = type.labelSmall, maxLines = 1)
+        Text(section.label, color = if (active || filled) Palette.Ink else Palette.Muted, style = type.labelSmall, maxLines = 1)
     }
 }
 
@@ -350,9 +405,9 @@ private fun UpdateDialog(state: UpdateUiState, onInstall: () -> Unit, onRetry: (
         },
         onDismiss = onDismiss,
         actions = {
-            AppButton(if (state.phase == UpdatePhase.READY) "Later" else "Dismiss", kind = ButtonKind.Quiet, onClick = onDismiss)
+            AppButton(if (state.phase == UpdatePhase.READY) "Later" else "Dismiss", Modifier.grabFocus(state.phase != UpdatePhase.READY), ButtonKind.Quiet, onClick = onDismiss)
             when (state.phase) {
-                UpdatePhase.READY -> AppButton("Install", kind = ButtonKind.Primary, onClick = onInstall)
+                UpdatePhase.READY -> AppButton("Install", Modifier.grabFocus(), kind = ButtonKind.Primary, onClick = onInstall)
                 UpdatePhase.ERROR -> AppButton("Retry", kind = ButtonKind.Primary, onClick = onRetry)
                 else -> Unit
             }

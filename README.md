@@ -11,6 +11,7 @@ Native anime app with one shared Kotlin/Compose UI for Android and Linux desktop
 - Home screen with continue-watching
 - In-app update check with download/install screen (Android) and auto-download/restart (Linux), re-checked when the app regains focus
 - Android picture-in-picture
+- Android TV and Fire TV: full remote control, see [docs/tv.md](docs/tv.md)
 - In-app update screens with automatic download (Android install prompt, Linux restart)
 - Recents sorting, new-episode markers (refreshed for airing shows) and fully-watched ordering
 - Episode lists use the aired count for ongoing shows (AniList `nextAiringEpisode`), not the planned total
@@ -48,7 +49,7 @@ Version lives in `version.properties`; tags are `v<version>`.
 Both apps check `https://api.github.com/repos/VLingott/anime/releases/latest` at launch and from
 Settings → Check for updates.
 
-- Checks are limited to one per minute per install.
+- Checks are limited to one every 10 seconds per install. Failed automatic checks stay silent; only manual ones show an error.
 - A GitHub `403`/`429` rate limit blocks further checks until `X-RateLimit-Reset`.
 - Android: downloads the newest APK and opens the system installer.
 - Linux: downloads the tar, unpacks it and restarts into the new build.

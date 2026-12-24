@@ -233,7 +233,7 @@ class SubtitleService(cacheDir: File? = null) {
 object SubtitleParser {
     private val time = Regex("""(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})""")
     private val tag = Regex("<[^>]+>")
-    private val assTag = Regex("""\{\\[^}]*}""")
+    private val assTag = Regex("""\{\\[^}]*\}""")
 
     fun parse(text: String): List<dev.anime.model.SubtitleCue> {
         val blocks = text.replace("\r\n", "\n").replace('\r', '\n')

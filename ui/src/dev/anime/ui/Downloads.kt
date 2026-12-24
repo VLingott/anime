@@ -61,6 +61,21 @@ internal fun downloadRequest(
         .takeIf { deps.progress.onlineSubtitles() && deps.progress.subtitlesEnabled(id) != false },
 )
 
+internal fun downloadLabel(item: DownloadItem): String = when (item.state) {
+    DownloadState.QUEUED -> "Queued"
+    DownloadState.RUNNING -> "Saving ${(item.progress * 100).toInt()}%"
+    DownloadState.DONE -> "Saved"
+    DownloadState.FAILED -> "Download failed"
+}
+
+internal fun downloadAction(manager: DownloadManager, item: DownloadItem?, request: () -> DownloadRequest): Option =
+    when (item?.state) {
+        null -> Option("Download", AppIcons.Download) { manager.enqueue(listOf(request())) }
+        DownloadState.FAILED -> Option("Retry download", AppIcons.Forward) { manager.enqueue(listOf(request())) }
+        DownloadState.QUEUED, DownloadState.RUNNING -> Option("Cancel download", AppIcons.Close) { manager.remove(item.key) }
+        DownloadState.DONE -> Option("Delete download", AppIcons.Trash, danger = true) { manager.remove(item.key) }
+    }
+
 @Composable
 internal fun DownloadButton(
     manager: DownloadManager,
@@ -265,23 +280,25 @@ private val DownloadItem.episodeLabel: String
 
 @Composable
 private fun ActiveRow(deps: Deps, manager: DownloadManager, item: DownloadItem, status: String, onPlay: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().pressable(Shapes.Card, label = "Play", onClick = onPlay).padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Poster(deps, item.cover, Modifier.width(48.dp).aspectRatio(2f / 3f))
-        Column(Modifier.weight(1f)) {
-            Text(item.title, style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(item.episodeLabel, color = Palette.Soft, style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                status,
-                color = if (item.state == DownloadState.FAILED) Palette.Danger else Palette.Muted,
-                style = type.bodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (item.state == DownloadState.RUNNING) ProgressLine(item.progress, Modifier.padding(top = 8.dp), height = 4.dp)
+    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).remembersFocus(item.key).pressable(Shapes.Card, label = "Play", inset = true, onClick = onPlay).padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Poster(deps, item.cover, Modifier.width(48.dp).aspectRatio(2f / 3f))
+            Column(Modifier.weight(1f)) {
+                Text(item.title, style = type.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(item.episodeLabel, color = Palette.Soft, style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    status,
+                    color = if (item.state == DownloadState.FAILED) Palette.Danger else Palette.Muted,
+                    style = type.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (item.state == DownloadState.RUNNING) ProgressLine(item.progress, Modifier.padding(top = 8.dp), height = 4.dp)
+            }
         }
         DownloadButton(manager, item, { requestFor(deps, item) })
         if (item.state == DownloadState.FAILED) AppIconButton(AppIcons.Close, "Remove") { manager.remove(item.key) }
@@ -290,25 +307,27 @@ private fun ActiveRow(deps: Deps, manager: DownloadManager, item: DownloadItem, 
 
 @Composable
 private fun SavedRow(deps: Deps, manager: DownloadManager, item: DownloadItem, status: String, onPlay: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().pressable(Shapes.Card, label = "Play", onClick = onPlay).padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.width(56.dp), contentAlignment = Alignment.Center) { Icon(AppIcons.Play, null, Modifier.size(20.dp)) }
-        val title: @Composable (Modifier) -> Unit = {
-            Text(item.episodeLabel, style = type.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = it)
-        }
-        val detail: @Composable () -> Unit = {
-            Text(status, color = Palette.Muted, style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (LocalWide.current) {
-            title(Modifier.weight(1f))
-            detail()
-        } else {
-            Column(Modifier.weight(1f)) {
-                title(Modifier)
+    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).remembersFocus(item.key).pressable(Shapes.Card, label = "Play", inset = true, onClick = onPlay).padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.width(56.dp), contentAlignment = Alignment.Center) { Icon(AppIcons.Play, null, Modifier.size(20.dp)) }
+            val title: @Composable (Modifier) -> Unit = {
+                Text(item.episodeLabel, style = type.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = it)
+            }
+            val detail: @Composable () -> Unit = {
+                Text(status, color = Palette.Muted, style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (LocalWide.current) {
+                title(Modifier.weight(1f))
                 detail()
+            } else {
+                Column(Modifier.weight(1f)) {
+                    title(Modifier)
+                    detail()
+                }
             }
         }
         DownloadButton(manager, item, { requestFor(deps, item) }, savedIcon = AppIcons.Trash)

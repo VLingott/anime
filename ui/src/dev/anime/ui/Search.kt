@@ -41,6 +41,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -67,6 +68,9 @@ import kotlinx.coroutines.withContext
 private val SearchFilters.active: Boolean
     get() = genres.isNotEmpty() || excludedGenres.isNotEmpty() || tags.isNotEmpty() || excludedTags.isNotEmpty() ||
         minScore > 0 || formats.isNotEmpty() || statuses.isNotEmpty() || season != null || seasonYear.isNotBlank()
+
+/** The whole tag catalog has hundreds of entries, too many to step through with a remote. */
+private const val TV_TAGS = 16
 
 private fun SearchFilters.cleared() = SearchFilters(query = query, sort = sort, showFilters = showFilters)
 
@@ -108,7 +112,8 @@ internal fun SearchScreen(
     val wide = LocalWide.current
     deps.back.Back { if (filters.showFilters) onFilters(filters.copy(showFilters = false)) else onBack() }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val tv = LocalTv.current
+    LaunchedEffect(Unit) { if (!tv) runCatching { focus.requestFocus() } }
     fun filterFor(pageNumber: Int) = AniListFilter(
         search = filters.query.trim(),
         includeAdult = includeAdult,
@@ -278,7 +283,7 @@ internal fun SearchScreen(
                             value = filters.query,
                             placeholder = "Search anime",
                             onValueChange = { onFilters(filters.copy(query = it)) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).remembersFocus("query", first = true),
                             fieldModifier = Modifier.focusRequester(focus),
                             height = if (wide) 48.dp else 44.dp,
                             icon = AppIcons.Search,
@@ -289,6 +294,7 @@ internal fun SearchScreen(
                         if (wide) {
                             AppButton(
                                 "Filters",
+                                Modifier.remembersFocus("filters"),
                                 kind = if (filters.active || filters.showFilters) ButtonKind.Primary else ButtonKind.Secondary,
                                 icon = AppIcons.Filter,
                                 onClick = toggle,
@@ -347,7 +353,7 @@ internal fun SearchScreen(
                 }
             }
             if (wide && filters.showFilters) {
-                filterPanel(Modifier.width(380.dp).fillMaxHeight().background(Palette.Surface))
+                filterPanel(Modifier.focusZone(listOf(FocusDirection.Left)).width(380.dp).fillMaxHeight().background(Palette.Surface))
             }
         }
 
@@ -363,7 +369,7 @@ internal fun SearchScreen(
 private fun SearchCard(deps: Deps, hit: SearchHit, titleLanguage: TitleLanguage, onClick: () -> Unit) {
     val height = if (LocalWide.current) 168.dp else 144.dp
     Row(
-        Modifier.fillMaxWidth().pressable(Shapes.Card, onClick = onClick),
+        Modifier.fillMaxWidth().remembersFocus("series-${hit.externalId}").pressable(Shapes.Card, inset = true, onClick = onClick),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Box(Modifier.height(height).aspectRatio(2f / 3f)) {
@@ -431,14 +437,17 @@ private fun FilterPanel(
     onDone: () -> Unit,
     modifier: Modifier,
 ) {
+    val tv = LocalTv.current
     var tagQuery by remember { mutableStateOf("") }
     val tagOptions = remember(tagCatalog, fallbackTags, tagQuery, filters.tags, filters.excludedTags, includeAdult) {
         val selected = filters.tags + filters.excludedTags
         val catalog = tagCatalog.filter { includeAdult || !it.adult }.map { it.name }
         val query = tagQuery.trim()
-        (catalog.ifEmpty { fallbackTags } + selected).distinct().filter { tag ->
+        if (tv && query.isEmpty()) return@remember (selected + fallbackTags).distinct().take(TV_TAGS)
+        val matching = (catalog.ifEmpty { fallbackTags } + selected).distinct().filter { tag ->
             query.isEmpty() || tag in selected || tag.contains(query, ignoreCase = true)
         }
+        if (tv) matching.take(TV_TAGS) else matching
     }
 
     Column(modifier) {
@@ -448,11 +457,11 @@ private fun FilterPanel(
         ) {
             Text("Filters", style = type.titleLarge, modifier = Modifier.weight(1f))
             AppButton("Clear", kind = ButtonKind.Quiet) { onFilters(filters.cleared()) }
-            AppButton("Done", kind = ButtonKind.Primary, onClick = onDone)
+            AppButton("Done", Modifier.grabFocus(), kind = ButtonKind.Primary, onClick = onDone)
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
             Text(
-                "Tap a genre or tag once to include it, twice to exclude it.",
+                "${if (tv) "Press" else "Tap"} a genre or tag once to include it, twice to exclude it.",
                 color = Palette.Muted,
                 style = type.bodySmall,
                 modifier = Modifier.padding(top = 4.dp),
@@ -491,7 +500,10 @@ private fun FilterPanel(
             }
 
             FilterHeading("Minimum score", if (filters.minScore > 0) "${filters.minScore}+" else "Any")
-            Slider(
+            if (tv) ChipChoice(
+                listOf(0 to "Any") + listOf(60, 70, 80, 90).map { it to "$it+" },
+                filters.minScore,
+            ) { onFilters(filters.copy(minScore = it)) } else Slider(
                 value = filters.minScore.toFloat(),
                 onValueChange = { onFilters(filters.copy(minScore = it.toInt())) },
                 valueRange = 0f..100f,

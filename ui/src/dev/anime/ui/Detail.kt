@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -41,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -190,7 +193,7 @@ internal fun DetailScreen(
         ),
     )
 
-    var chosenSeason by remember(id) { mutableStateOf<Int?>(null) }
+    var chosenSeason by rememberSaveable(id) { mutableStateOf<Int?>(null) }
     val season = seasons.firstOrNull { it.first == (chosenSeason ?: playTarget?.first) } ?: seasons.firstOrNull()
     val scrolled by remember(id) {
         derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 420 }
@@ -200,6 +203,7 @@ internal fun DetailScreen(
         if (seasons.isEmpty()) verb else "$verb S$targetSeason E$targetEpisode"
     }
 
+    val tv = LocalTv.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = LocalWide.current
         val side = gutter(maxWidth)
@@ -214,21 +218,21 @@ internal fun DetailScreen(
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 DetailHeader(deps, d, title, side, onGenre, onTag, onDescription = { showDesc = true }) {
                     playTarget?.let { (targetSeason, targetEpisode) ->
-                        AppButton(playLabel.orEmpty(), kind = ButtonKind.Primary, icon = AppIcons.Play, large = true) {
+                        AppButton(playLabel.orEmpty(), Modifier.remembersFocus("play", first = true), kind = ButtonKind.Primary, icon = AppIcons.Play, large = true) {
                             play(targetSeason, targetEpisode)
                         }
                     }
                     if (d.format == "MOVIE" && seasons.isEmpty()) {
                         MovieDownloadButton(downloads, downloadsByKey[downloadKey(id, 1, 1)]) { requestFor(1, 1, null) }
                     }
-                    d.siteUrl?.let { url ->
+                    d.siteUrl?.takeIf { !tv }?.let { url ->
                         AppIconButton(AppIcons.External, "Open on AniList", size = 48.dp) { deps.openUrl(url) }
                     }
                 }
             }
 
-            if (d.characters.isNotEmpty()) {
-                item(key = "characters", span = { GridItemSpan(maxLineSpan) }) {
+            val characters: LazyGridScope.() -> Unit = {
+                if (d.characters.isNotEmpty()) item(key = "characters", span = { GridItemSpan(maxLineSpan) }) {
                     Column(Modifier.padding(top = if (wide) 0.dp else 20.dp)) {
                         Text("Characters", style = type.titleLarge, modifier = Modifier.padding(bottom = 14.dp))
                         Strip(spacing = 16.dp) {
@@ -237,6 +241,8 @@ internal fun DetailScreen(
                     }
                 }
             }
+
+            if (!tv) characters()
 
             if (seasons.isEmpty() && d.format != "MOVIE") {
                 item(key = "no-episodes", span = { GridItemSpan(maxLineSpan) }) {
@@ -282,13 +288,21 @@ internal fun DetailScreen(
                 }
                 items(episodes, key = { "$seasonNumber-${it.number}-${it.title}" }) { episode ->
                     val number = episode.number
+                    val saved = number?.let { downloadsByKey[downloadKey(id, seasonNumber, it)] }
                     EpisodeCell(
                         deps, id, seasonNumber, episode, d.bannerImage ?: d.coverImage,
+                        saved = saved,
+                        options = {
+                            val action = number?.let {
+                                downloadAction(downloads, saved) { requestFor(seasonNumber, number, episode.title) }
+                            }
+                            listOfNotNull(Option("Play", AppIcons.Play) { play(seasonNumber, number ?: 0) }, action)
+                        },
                         download = {
                             if (number != null) {
                                 DownloadButton(
                                     downloads,
-                                    downloadsByKey[downloadKey(id, seasonNumber, number)],
+                                    saved,
                                     request = { requestFor(seasonNumber, number, episode.title) },
                                 )
                             }
@@ -297,9 +311,10 @@ internal fun DetailScreen(
                     )
                 }
             }
+            if (tv) characters()
         }
 
-        Box(Modifier.fillMaxWidth()) {
+        if (!tv) Box(Modifier.fillMaxWidth()) {
             Column {
                 AnimatedVisibility(scrolled, enter = fadeIn(), exit = fadeOut()) {
                     Box(
@@ -335,7 +350,7 @@ internal fun DetailScreen(
             title = title,
             onDismiss = { showDesc = false },
             maxWidth = 620.dp,
-            actions = { AppButton("Close") { showDesc = false } },
+            actions = { AppButton("Close", Modifier.grabFocus()) { showDesc = false } },
         ) {
             Text(d.description.orEmpty(), color = Palette.Soft, style = type.bodyLarge)
         }
@@ -355,6 +370,7 @@ private fun DetailHeader(
     actions: @Composable () -> Unit,
 ) {
     val wide = LocalWide.current
+    val tv = LocalTv.current
 
     val heading: @Composable () -> Unit = {
         Text(
@@ -362,7 +378,7 @@ private fun DetailHeader(
             style = if (wide) type.displayMedium else type.displaySmall,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
-            modifier = if (d.siteUrl == null) Modifier
+            modifier = if (d.siteUrl == null || tv) Modifier
             else Modifier.pressable(Shapes.Image, label = "Open on AniList") { d.siteUrl?.let(deps.openUrl) },
         )
         FlowRow(
@@ -393,7 +409,8 @@ private fun DetailHeader(
                 style = type.bodyMedium,
                 maxLines = if (wide) 4 else 3,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.pressable(Shapes.Image, label = "Read full description", onClick = onDescription),
+                modifier = Modifier.remembersFocus("description")
+                    .pressable(Shapes.Image, label = "Read full description", inset = true, onClick = onDescription),
             )
         }
         val tags = d.tags.filter { it.rank > 50 }.sortedByDescending { it.rank }.take(14).map { it.name }
@@ -406,20 +423,20 @@ private fun DetailHeader(
     }
 
     Box(Modifier.bleed(side)) {
-        Box(Modifier.fillMaxWidth().height(if (wide) 400.dp else 300.dp)) {
+        Box(Modifier.fillMaxWidth().height(if (tv) 300.dp else if (wide) 400.dp else 300.dp)) {
             deps.images.Image(d.bannerImage ?: d.coverImage, Modifier.fillMaxSize(), ContentScale.Crop)
             Scrim(Modifier, 0f to 0.55f, 0.35f to 0.35f, 1f to 1f)
         }
         if (wide) {
             Row(
-                Modifier.padding(start = side, end = side, top = 150.dp),
+                Modifier.padding(start = side, end = side, top = if (tv) 48.dp else 150.dp),
                 horizontalArrangement = Arrangement.spacedBy(36.dp),
             ) {
-                Poster(deps, d.coverImage, Modifier.width(236.dp).aspectRatio(2f / 3f), Shapes.Card)
+                Poster(deps, d.coverImage, Modifier.width(if (tv) 200.dp else 236.dp).aspectRatio(2f / 3f), Shapes.Card)
                 Column(Modifier.weight(1f).padding(top = 24.dp)) {
                     heading()
                     Row(
-                        Modifier.padding(top = 22.dp, bottom = 20.dp),
+                        Modifier.revealsAbove(280.dp).padding(top = 22.dp, bottom = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) { actions() }
@@ -448,10 +465,10 @@ private fun Character(deps: Deps, character: DetailCharacter) {
     val size = if (LocalWide.current) 92.dp else 76.dp
     val open = character.id?.let { { deps.openUrl("https://anilist.co/character/$it") } }
     Column(
-        Modifier.width(size).then(if (open != null) Modifier.pressable(Shapes.Image, label = "Open on AniList", onClick = open) else Modifier),
+        Modifier.width(size).then(if (LocalTv.current) Modifier.focusFrame(Shapes.Image).focusable().padding(4.dp) else if (open != null) Modifier.pressable(Shapes.Image, label = "Open on AniList", onClick = open) else Modifier),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Poster(deps, character.image, Modifier.size(size), Shapes.Pill)
+        Poster(deps, character.image, Modifier.fillMaxWidth().aspectRatio(1f), Shapes.Pill)
         Text(
             character.name,
             color = Palette.Soft,
@@ -483,6 +500,7 @@ private fun SeasonHeader(seasons: List<Int>, current: Int, onSeason: (Int) -> Un
             verticalAlignment = Alignment.CenterVertically,
         ) {
             tabs(Modifier.weight(1f))
+            if (LocalTv.current) Text("Hold OK for options", color = Palette.Muted, style = type.labelMedium)
             action()
         }
     } else {
@@ -506,6 +524,8 @@ private fun EpisodeCell(
     season: Int,
     episode: TvmazeEpisode,
     fallbackImage: String?,
+    saved: DownloadItem?,
+    options: () -> List<Option>,
     download: @Composable () -> Unit,
     onClick: () -> Unit,
 ) {
@@ -513,6 +533,9 @@ private fun EpisodeCell(
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val number = episode.number ?: 0
+    val tv = LocalTv.current
+    var choosing by remember { mutableStateOf(false) }
+    if (choosing) OptionsDialog(episode.title ?: "Episode $number", options()) { choosing = false }
     val thumb: @Composable (Modifier) -> Unit = { modifier ->
         Box(modifier.aspectRatio(16f / 9f).clip(Shapes.Image).background(Palette.Raised)) {
             deps.images.Image(episode.thumb ?: fallbackImage, Modifier.fillMaxSize(), ContentScale.Crop)
@@ -529,7 +552,7 @@ private fun EpisodeCell(
     val caption: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier) {
             Text(
-                "Episode $number" + episode.airdate?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(),
+                "Episode $number" + (if (tv) saved?.let { " · ${downloadLabel(it)}" }.orEmpty() else "") + episode.airdate?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(),
                 color = Palette.Muted,
                 style = type.labelMedium,
                 maxLines = 1,
@@ -543,13 +566,20 @@ private fun EpisodeCell(
             )
         }
     }
-    val press = Modifier.hoverable(interaction).pressable(Shapes.Image, label = "Play", onClick = onClick)
+    val press = Modifier.remembersFocus("episode-$season-$number").hoverable(interaction).pressable(
+        Shapes.Image,
+        label = "Play",
+        inset = true,
+        longClickLabel = "Options".takeIf { tv },
+        onLongClick = if (tv) ({ choosing = true }) else null,
+        onClick = onClick,
+    )
     if (wide) {
         Column(press) {
             thumb(Modifier.fillMaxWidth())
             Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 caption(Modifier.weight(1f))
-                download()
+                if (!tv) download()
             }
         }
     } else {
@@ -592,13 +622,7 @@ private fun MovieDownloadButton(manager: dev.anime.download.DownloadManager, ite
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         DownloadButton(manager, item, request, size = 48.dp)
         Text(
-            when (item?.state) {
-                null -> "Download movie"
-                DownloadState.QUEUED -> "Queued"
-                DownloadState.RUNNING -> "Saving ${(item.progress * 100).toInt()}%"
-                DownloadState.DONE -> "Saved"
-                DownloadState.FAILED -> "Download failed"
-            },
+            item?.let(::downloadLabel) ?: "Download movie",
             color = Palette.Soft,
             style = type.labelLarge,
         )
