@@ -2,6 +2,7 @@ package dev.anime.search
 
 import dev.anime.cache.DiskCache
 import dev.anime.model.PlayResponse
+import dev.anime.model.PlaySource
 import dev.anime.model.StreamResolution
 import dev.anime.source.SourceContext
 import dev.anime.source.play.AllAnimeProvider
@@ -99,6 +100,9 @@ class PlaybackService(
     /** When false, adult-only providers are neither exposed nor used. */
     @Volatile private var adultContentAllowed = false
 
+    /** Downloaded copy of an episode; wins over streaming. */
+    @Volatile var offline: (suspend (Long, Int, Int) -> PlaySource?)? = null
+
     fun setDisabledProviders(ids: Set<String>) {
         disabledProviders = ids
     }
@@ -127,6 +131,10 @@ class PlaybackService(
             ?: return PlayResponse(0, null, season, episode, error = "invalid id")
         if (episode < 1 || episode > 9999) {
             return PlayResponse(animeId, null, season, episode, error = "invalid episode")
+        }
+
+        offline?.invoke(animeId, season, episode)?.let {
+            return PlayResponse(animeId, null, season, episode, sources = listOf(it))
         }
 
         val key = "$animeId|${season.coerceAtLeast(1)}|$episode"

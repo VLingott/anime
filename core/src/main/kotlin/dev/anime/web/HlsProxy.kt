@@ -77,15 +77,15 @@ class HlsProxy(
         }
     }
 
-    suspend fun openLink(dataLink: String): Result? {
-        val extracted = FlixCloud.extract(dataLink, ctx) ?: return null
-        val (streamUrl, streamCtx) = extracted
+    private suspend fun decryptedUrl(dataLink: String): String? {
+        val (streamUrl, streamCtx) = FlixCloud.extract(dataLink, ctx) ?: return null
         FlixCloud.register(streamUrl, streamCtx.wPayload, streamCtx.mask)
-        val decrypted = FlixCloud.DEC + "/parse-flixcloud?url=" +
+        return FlixCloud.DEC + "/parse-flixcloud?url=" +
             URLEncoder.encode(streamUrl, Charsets.UTF_8) +
             "&w_payload=" + URLEncoder.encode(streamCtx.wPayload, Charsets.UTF_8)
-        return handle(decrypted)
     }
+
+    suspend fun openLink(dataLink: String): Result? = decryptedUrl(dataLink)?.let { handle(it) }
 
     private fun resolveTarget(rawUrl: String): String? {
         val requested = rawUrl.trim()
@@ -96,14 +96,36 @@ class HlsProxy(
         }
     }
 
-    suspend fun openLinkFile(dataLink: String): Result? {
-        val extracted = FlixCloud.extract(dataLink, ctx) ?: return null
-        val (streamUrl, streamCtx) = extracted
-        FlixCloud.register(streamUrl, streamCtx.wPayload, streamCtx.mask)
-        val decrypted = FlixCloud.DEC + "/parse-flixcloud?url=" +
-            URLEncoder.encode(streamUrl, Charsets.UTF_8) +
-            "&w_payload=" + URLEncoder.encode(streamCtx.wPayload, Charsets.UTF_8)
-        return handleFile(decrypted)
+    suspend fun openLinkFile(dataLink: String): Result? = decryptedUrl(dataLink)?.let { handleFile(it) }
+
+    /** Upstream URL behind a play source URL (`...?u=` or `...?link=`). */
+    suspend fun upstream(sourceUrl: String): String? {
+        val params = sourceUrl.substringAfter('?', "").split('&').associate {
+            it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), Charsets.UTF_8)
+        }
+        return params["u"]?.let { resolveTarget(it) } ?: params["link"]?.let { decryptedUrl(it) }
+    }
+
+    /** Unrewritten upstream text plus the URL its relative references resolve against. */
+    suspend fun upstreamText(url: String): Pair<String, String>? {
+        val text = withTimeoutOrNull(PLAYLIST_TIMEOUT_MS) {
+            val response = ctx.http.get(url) {
+                timeout { requestTimeoutMillis = PLAYLIST_TIMEOUT_MS + 2_000 }
+                header(HttpHeaders.UserAgent, UA)
+                header(HttpHeaders.Accept, "*/*")
+                val (origin, referer) = headersFor(url)
+                header(HttpHeaders.Origin, origin)
+                header(HttpHeaders.Referrer, referer)
+            }
+            if (response.status.value in 200..299) response.bodyAsText() else null
+        } ?: return null
+        return text to effectiveBase(url)
+    }
+
+    /** Decoded segment or key, shared with playback through the segment cache. */
+    suspend fun fetch(url: String): File? {
+        ensureScanned()
+        return cachedFile(url)
     }
 
     suspend fun handleFile(rawUrl: String): Result? {
@@ -158,18 +180,9 @@ class HlsProxy(
     }
 
     private suspend fun fetchPlaylist(url: String): Result.Playlist? {
-        val text = withTimeoutOrNull(PLAYLIST_TIMEOUT_MS) {
-            ctx.http.get(url) {
-                timeout { requestTimeoutMillis = PLAYLIST_TIMEOUT_MS + 2_000 }
-                header(HttpHeaders.UserAgent, UA)
-                header(HttpHeaders.Accept, "*/*")
-                val (origin, referer) = headersFor(url)
-                header(HttpHeaders.Origin, origin)
-                header(HttpHeaders.Referrer, referer)
-            }.bodyAsText()
-        } ?: return null
+        val (text, base) = upstreamText(url) ?: return null
         if (!text.trimStart().startsWith("#EXTM3U")) return null
-        return Result.Playlist(rewritePlaylist(text, effectiveBase(url)))
+        return Result.Playlist(rewritePlaylist(text, base))
     }
 
     /** Origin/referer per upstream host; some CDNs time out or stub out others. */
@@ -333,9 +346,11 @@ class HlsProxy(
                 decoded.copyTo(file, overwrite = true)
                 decoded.delete()
             }
-            total += file.length()
-            entries += 1
-            if (total > capBytes) prune()
+            synchronized(this) {
+                total += file.length()
+                entries += 1
+                if (total > capBytes) prune()
+            }
             file
         } catch (error: Exception) {
             AppLog.w("hls", "Segment decode failed", error)

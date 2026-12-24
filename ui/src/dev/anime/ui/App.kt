@@ -117,6 +117,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.unit.sp
+import dev.anime.download.DownloadState
+import dev.anime.download.downloadKey
 import dev.anime.model.DetailResult
 import dev.anime.model.PlaySource
 import dev.anime.model.SubtitleTrack
@@ -153,6 +155,7 @@ class CoreHandles(
     val tvmaze: TvmazeEpisodesSource,
     val details: Details,
     val playback: PlaybackService,
+    val downloads: dev.anime.download.DownloadManager,
     cacheDir: java.io.File? = null,
 ) {
     val series: SeriesRepository = SeriesRepository(details, tvmaze, cacheDir)
@@ -497,6 +500,7 @@ fun App(deps: Deps) {
     var player by rememberSaveable(stateSaver = PlayerArgsSaver) { mutableStateOf<PlayerArgs?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var searchMode by rememberSaveable { mutableStateOf(false) }
+    var showDownloads by rememberSaveable { mutableStateOf(false) }
     var titleLanguage by remember { mutableStateOf(TitleLanguage.entries.getOrElse(deps.progress.titleLanguage()) { TitleLanguage.ROMAJI }) }
     var hideAdult by remember { mutableStateOf(deps.progress.hideAdultContent()) }
     var disabledProviders by remember { mutableStateOf(deps.progress.disabledProviders()) }
@@ -533,6 +537,24 @@ fun App(deps: Deps) {
                     subtitleSize = subtitleSize,
                     onClose = { player = null; refreshTick++ },
                     onPlayNext = { next -> player = next },
+                )
+            } else if (showDownloads) {
+                DownloadsScreen(
+                    deps = deps,
+                    onBack = { showDownloads = false },
+                    onPlay = { item ->
+                        player = PlayerArgs(
+                            id = item.id,
+                            season = item.season,
+                            episode = item.episode,
+                            label = "${item.title} · S${item.season} E${item.episode}",
+                            title = item.title,
+                            cover = item.cover,
+                            score = item.score,
+                            episodeTitle = item.episodeTitle,
+                            absoluteEpisode = item.absoluteEpisode,
+                        )
+                    },
                 )
             } else if (selected != null) {
                 DetailScreen(
@@ -621,6 +643,7 @@ fun App(deps: Deps) {
                         deps.progress.saveSubtitleLanguage(value)
                     },
                     onSearch = { searchMode = true },
+                    onDownloads = { showDownloads = true },
                     onResume = { recent ->
                         val displayTitle = recentTitle(
                             recent,
@@ -718,6 +741,7 @@ private fun HomeScreen(
     subtitleLanguage: String,
     onSetSubtitleLanguage: (String) -> Unit,
     onSearch: () -> Unit,
+    onDownloads: () -> Unit,
     onResume: (RecentSeries) -> Unit,
 ) {
     var localTick by remember { mutableIntStateOf(0) }
@@ -798,6 +822,13 @@ private fun HomeScreen(
             }
             Spacer(Modifier.width(8.dp))
             HomeSortButton(sort) { sort = it }
+            Spacer(Modifier.width(8.dp))
+            val downloadItems by deps.core.downloads.items.collectAsState()
+            IconSquareButton(
+                SquareIcon.Download,
+                active = downloadItems.any { it.state != dev.anime.download.DownloadState.DONE },
+                onClick = onDownloads,
+            )
             Spacer(Modifier.width(8.dp))
             IconSquareButton(SquareIcon.Settings, active = false) { showSettings = true }
         }
@@ -944,6 +975,7 @@ private fun HomeScreen(
                         lineHeight = 15.sp,
                         modifier = Modifier.padding(top = 6.dp),
                     )
+                    DownloadSettingsSection(deps.core.downloads)
                     Text(
                         "Clear cached data",
                         color = Color(0xFFF5F5F2),
@@ -965,7 +997,7 @@ private fun HomeScreen(
                         modifier = Modifier.padding(top = 6.dp),
                     )
                     Text(
-                        "Removes search, series, stream and image metadata caches. Progress is kept.",
+                        "Removes search, series, stream and image metadata caches. Progress and downloads are kept.",
                         color = Color(0xFF9B9B96),
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
@@ -1418,10 +1450,10 @@ private fun SearchScreen(
     }
 }
 
-private enum class SquareIcon { Filter, Sort, Back, Close, Language, Settings }
+internal enum class SquareIcon { Filter, Sort, Back, Close, Language, Settings, Download }
 
 @Composable
-private fun IconSquareButton(
+internal fun IconSquareButton(
     icon: SquareIcon,
     active: Boolean,
     background: Color? = null,
@@ -1496,6 +1528,12 @@ private fun IconSquareButton(
                             StrokeCap.Round,
                         )
                     }
+                }
+                SquareIcon.Download -> {
+                    drawLine(color, Offset(w * 0.5f, h * 0.1f), Offset(w * 0.5f, h * 0.66f), stroke, StrokeCap.Round)
+                    drawLine(color, Offset(w * 0.26f, h * 0.44f), Offset(w * 0.5f, h * 0.68f), stroke, StrokeCap.Round)
+                    drawLine(color, Offset(w * 0.74f, h * 0.44f), Offset(w * 0.5f, h * 0.68f), stroke, StrokeCap.Round)
+                    drawLine(color, Offset(w * 0.18f, h * 0.9f), Offset(w * 0.82f, h * 0.9f), stroke, StrokeCap.Round)
                 }
                 SquareIcon.Language -> {
                     drawCircle(color, radius = w * 0.4f, center = Offset(w / 2f, h / 2f), style = Stroke(stroke))
@@ -1741,7 +1779,7 @@ private fun FilterPanel(
 }
 
 @Composable
-private fun Label(text: String) {
+internal fun Label(text: String) {
     Text(text, color = Color(0xFF9B9B96), fontSize = 10.sp, letterSpacing = 1.sp, modifier = Modifier.padding(top = 10.dp, bottom = 6.dp))
 }
 
@@ -1776,7 +1814,7 @@ private fun SortSelector(filters: SearchFilters, onFilters: (SearchFilters) -> U
 }
 
 @Composable
-private fun Chip(
+internal fun Chip(
     text: String,
     selected: Boolean,
     excluded: Boolean = false,
@@ -1944,8 +1982,8 @@ private fun DetailScreen(
                 .getOrNull()
         }
         skeletonTimer.cancel()
-        detail = view?.detail
-        seasons = view?.seasons.orEmpty()
+        detail = view?.detail ?: detail
+        seasons = view?.seasons ?: seasons
         loading = false
         refreshing = false
         showSkeleton = false
@@ -1989,6 +2027,14 @@ private fun DetailScreen(
             }.onFailure { AppLog.w("playback", "Prewarm failed for $id S${target.first} E${target.second}", it) }
         }
     }
+
+    val downloads = deps.core.downloads
+    val downloadItems by downloads.items.collectAsState()
+    val downloadsByKey = remember(downloadItems) { downloadItems.associateBy { it.key } }
+    fun requestFor(season: Int, episode: Int, episodeTitle: String?) = downloadRequest(
+        deps, id, displayTitle(d, titleLanguage), d.coverImage, d.averageScore, season, episode,
+        episodeTitle, absoluteEpisodeIndex(seasons, season, episode),
+    )
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -2175,6 +2221,28 @@ private fun DetailScreen(
                             }
                         }
 
+                        if (d.format == "MOVIE" && seasons.isEmpty()) {
+                            item {
+                                Row(
+                                    Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DownloadButton(
+                                        downloads,
+                                        downloadsByKey[downloadKey(id, 1, 1)],
+                                        request = { requestFor(1, 1, null) },
+                                        size = 40.dp,
+                                    )
+                                    Text(
+                                        "Download movie",
+                                        color = Color(0xFFC9C9C3),
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(start = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+
                         run {
                             seasons.forEach { (seasonNumber, eps) ->
                                 item {
@@ -2183,14 +2251,43 @@ private fun DetailScreen(
                                         seasonNumber in 1900..2099 -> seasonNumber.toString()
                                         else -> "Season $seasonNumber"
                                     }
-                                    Text(
-                                        label.uppercase(),
-                                        color = Color(0xFF9B9B96),
-                                        fontSize = 11.sp,
-                                        letterSpacing = 1.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(start = 16.dp, top = if (seasonNumber == seasons.first().first) 18.dp else 20.dp, bottom = 8.dp),
-                                    )
+                                    val numbered = eps.filter { it.number != null }
+                                    val saved = numbered.count {
+                                        downloadsByKey[downloadKey(id, seasonNumber, it.number!!)]?.state == DownloadState.DONE
+                                    }
+                                    val missing = numbered.filter {
+                                        val state = downloadsByKey[downloadKey(id, seasonNumber, it.number!!)]?.state
+                                        state == null || state == DownloadState.FAILED
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = if (seasonNumber == seasons.first().first) 14.dp else 16.dp,
+                                            bottom = 8.dp,
+                                        ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            label.uppercase(),
+                                            color = Color(0xFF9B9B96),
+                                            fontSize = 11.sp,
+                                            letterSpacing = 1.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        when {
+                                            missing.isNotEmpty() -> PillButton("Download season") {
+                                                downloads.enqueue(missing.map { requestFor(seasonNumber, it.number!!, it.title) })
+                                            }
+                                            numbered.isNotEmpty() -> Text(
+                                                if (saved == numbered.size) "Season saved" else "Saving $saved/${numbered.size}",
+                                                color = Color(0xFF9B9B96),
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.padding(vertical = 8.dp),
+                                            )
+                                        }
+                                    }
                                     val epRowState = rememberLazyListState()
                                     LazyRow(
                                         state = epRowState,
@@ -2199,7 +2296,18 @@ private fun DetailScreen(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         items(eps, key = { "${seasonNumber}-${it.number}" }) { ep ->
-                                            EpisodeTile(deps, id, ep, seasonNumber, tileWidth) {
+                                            EpisodeTile(
+                                                deps, id, ep, seasonNumber, tileWidth,
+                                                download = {
+                                                    val number = ep.number ?: return@EpisodeTile
+                                                    DownloadButton(
+                                                        downloads,
+                                                        downloadsByKey[downloadKey(id, seasonNumber, number)],
+                                                        request = { requestFor(seasonNumber, number, ep.title) },
+                                                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                                                    )
+                                                },
+                                            ) {
                                                 onPlay(
                                                     seasonNumber,
                                                     ep.number ?: 0,
@@ -2596,7 +2704,15 @@ private fun ImageRatingRing(
 }
 
 @Composable
-private fun EpisodeTile(deps: Deps, id: Long, ep: TvmazeEpisode, season: Int, width: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
+private fun EpisodeTile(
+    deps: Deps,
+    id: Long,
+    ep: TvmazeEpisode,
+    season: Int,
+    width: androidx.compose.ui.unit.Dp,
+    download: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
+    onClick: () -> Unit,
+) {
     Box(
         Modifier.width(width).aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color(0xFF151515)).clickable(onClick = onClick),
     ) {
@@ -2612,6 +2728,7 @@ private fun EpisodeTile(deps: Deps, id: Long, ep: TvmazeEpisode, season: Int, wi
             modifier = Modifier.align(Alignment.BottomStart).padding(horizontal = 7.dp, vertical = 5.dp)
                 .edgeFadeRight(),
         )
+        download()
         val fraction = deps.progress.fraction(id, season, ep.number ?: 0)
         if (fraction != null && fraction > 0f) {
             Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.22f))) {
@@ -2831,6 +2948,40 @@ private fun PlayerOverlay(
         }
         upNextSeconds = null
         onPlayNext(nextArgs)
+    }
+
+    val downloads = deps.core.downloads
+    val downloadItems by downloads.items.collectAsState()
+    val downloadSettings by downloads.settings.collectAsState()
+    val currentDownload = downloadItems.firstOrNull { it.key == downloadKey(args.id, args.season, args.episode) }
+
+    LaunchedEffect(args, sources.isNotEmpty(), downloadSettings.autoNext) {
+        val count = downloadSettings.autoNext
+        if (count <= 0 || sources.isEmpty()) return@LaunchedEffect
+        val known = seasons ?: withContext(Dispatchers.IO) {
+            runCatching { deps.core.series.load(args.id, deps.core.ctx)?.seasons }.getOrNull()
+        } ?: return@LaunchedEffect
+        var season = args.season
+        var episode = args.episode
+        val upcoming = (1..count).mapNotNull {
+            val next = nextEpisode(known, season, episode) ?: return@mapNotNull null
+            season = next.season
+            episode = next.episode
+            downloadRequest(
+                deps, args.id, headerTitle, headerDetail?.coverImage ?: args.cover, args.score,
+                next.season, next.episode,
+                known.firstOrNull { it.first == next.season }?.second?.firstOrNull { it.number == next.episode }?.title,
+                next.absolute,
+            )
+        }
+        downloads.enqueue(upcoming)
+    }
+
+    DisposableEffect(args) {
+        onDispose {
+            val watched = session?.let { it.ended || (it.durationMs > 0 && it.positionMs >= it.durationMs * 0.92) }
+            if (watched == true) downloads.onWatched(args.id, args.season, args.episode)
+        }
     }
 
     val toggleFullscreen = {
@@ -3268,6 +3419,18 @@ private fun PlayerOverlay(
                                 }
                             }
                             Spacer(Modifier.weight(1f))
+                            DownloadButton(
+                                downloads,
+                                currentDownload,
+                                request = {
+                                    downloadRequest(
+                                        deps, args.id, args.title, args.cover, args.score, args.season,
+                                        args.episode, args.episodeTitle, args.absoluteEpisode,
+                                    )
+                                },
+                                modifier = Modifier.padding(end = 8.dp),
+                                size = 44.dp,
+                            )
                             IconSquareButton(SquareIcon.Close, active = false, background = Color(0xB3151515)) { onClose() }
                         }
                     }

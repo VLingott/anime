@@ -112,10 +112,14 @@ class SubtitleService(cacheDir: File? = null) {
             }
         }
         val text = runCatching {
-            ctx.http.get(url) {
-                header(HttpHeaders.UserAgent, UA)
-                header(HttpHeaders.Accept, "*/*")
-            }.bodyAsText()
+            if (url.startsWith("file:")) {
+                File(java.net.URI(url)).readText()
+            } else {
+                ctx.http.get(url) {
+                    header(HttpHeaders.UserAgent, UA)
+                    header(HttpHeaders.Accept, "*/*")
+                }.bodyAsText()
+            }
         }.onFailure { AppLog.w("subtitles", "Subtitle file download failed", it) }
             .getOrNull() ?: return emptyList()
 

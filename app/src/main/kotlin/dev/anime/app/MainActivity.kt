@@ -33,6 +33,10 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.datasource.DefaultDataSource
+import androidx.lifecycle.lifecycleScope
+import dev.anime.download.DownloadState
+import kotlinx.coroutines.flow.first
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -115,6 +119,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (isFinishing || isDestroyed) return
+        if (AppCore.downloads.hasWork) DownloadService.start(applicationContext)
         runCatching { updateChecker.checkForUpdates() }
             .onFailure { AppLog.w("update", "Resume update check failed", it) }
     }
@@ -141,6 +146,13 @@ class MainActivity : ComponentActivity() {
                 kotlinx.coroutines.delay(15 * 60_000L)
             }
         }
+        if (AppCore.downloads.hasWork) DownloadService.start(applicationContext)
+        lifecycleScope.launch {
+            AppCore.downloads.items.first { items -> items.any { it.state != DownloadState.DONE } }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+            }
+        }
         setContent {
             val deps = remember { androidDeps(this, updateChecker) }
             App(deps)
@@ -155,6 +167,7 @@ private fun androidDeps(activity: MainActivity, updateChecker: AndroidUpdateChec
         tvmaze = AppCore.tvmaze,
         details = AppCore.details,
         playback = AppCore.playback,
+        downloads = AppCore.downloads,
         cacheDir = java.io.File(activity.filesDir, "anime-cache"),
     ),
     player = activity.playerHostForDeps(),
@@ -330,7 +343,7 @@ internal class AndroidPlayerHost(private val activity: Activity) : PlayerHost {
 
         LaunchedEffect(url) {
             val previous = if (player.mediaItemCount > 0) player.currentPosition else resumeMs
-            val media = HlsMediaSource.Factory(HlsDataSourceFactory(AppCore.hls))
+            val media = HlsMediaSource.Factory(DefaultDataSource.Factory(context, HlsDataSourceFactory(AppCore.hls)))
                 .createMediaSource(MediaItem.fromUri(url))
             player.setMediaSource(media)
             player.prepare()

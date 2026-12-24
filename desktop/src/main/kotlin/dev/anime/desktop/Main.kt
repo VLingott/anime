@@ -28,6 +28,7 @@ import androidx.compose.ui.window.application
 import dev.anime.search.Details
 import dev.anime.cache.ByteLruCache
 import dev.anime.cache.CacheManager
+import dev.anime.download.DownloadManager
 import dev.anime.search.PlaybackService
 import dev.anime.store.FileRecentsStore
 import dev.anime.util.AppLog
@@ -88,7 +89,7 @@ private object Core {
     val hls: HlsProxy by lazy {
         HlsProxy(
             ctx,
-            dir = System.getProperty("java.io.tmpdir") + "/anime-hls-cache",
+            dir = java.io.File(cacheDir, "hls-cache").absolutePath,
             urlFor = { abs ->
                 "/api/hls?u=" + java.net.URLEncoder.encode(abs, Charsets.UTF_8) + "&k=" + proxyToken
             },
@@ -101,7 +102,21 @@ private object Core {
                 "http://127.0.0.1:$proxyPort$url" +
                     (if (url.contains('?')) "&" else "?") + "k=" + proxyToken
             },
-            health = dev.anime.search.ProviderHealth(java.io.File(System.getProperty("java.io.tmpdir"), "anime-provider-health.json")),
+            health = dev.anime.search.ProviderHealth(java.io.File(cacheDir, "provider-health.json")),
+            cacheDir = cacheDir,
+        )
+    }
+
+    val downloads: DownloadManager by lazy {
+        DownloadManager(
+            root = java.io.File(
+                System.getenv("XDG_DATA_HOME") ?: (System.getProperty("user.home") + "/.local/share"),
+                "anime/downloads",
+            ),
+            hls = hls,
+            playback = playback,
+            details = details,
+            ctx = ctx,
             cacheDir = cacheDir,
         )
     }
@@ -506,6 +521,7 @@ fun main() {
         previousCrashHandler?.uncaughtException(thread, error)
     }
     Core.startProxy()
+    Core.downloads
     kotlinx.coroutines.GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
         kotlinx.coroutines.delay(20_000)
         while (true) {
@@ -519,7 +535,9 @@ fun main() {
         val windowState = rememberWindowState(width = 1280.dp, height = 860.dp)
         val deps = remember {
             Deps(
-                core = CoreHandles(Core.ctx, Core.aniList, Core.tvmaze, Core.details, Core.playback, Core.cacheDir),
+                core = CoreHandles(
+                    Core.ctx, Core.aniList, Core.tvmaze, Core.details, Core.playback, Core.downloads, Core.cacheDir,
+                ),
                 player = DesktopPlayerHost { fullscreen ->
                     windowState.placement =
                         if (fullscreen) WindowPlacement.Fullscreen else WindowPlacement.Floating

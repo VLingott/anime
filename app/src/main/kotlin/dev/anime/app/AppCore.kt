@@ -1,6 +1,8 @@
 package dev.anime.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import dev.anime.download.DownloadManager
 import dev.anime.cache.CacheManager
 import dev.anime.search.Details
 import dev.anime.search.PlaybackService
@@ -34,6 +36,11 @@ object AppCore {
 
     @Volatile private var playbackService: PlaybackService? = null
 
+    @Volatile private var downloadManager: DownloadManager? = null
+
+    val downloads: DownloadManager
+        get() = downloadManager ?: error("core not initialized")
+
     @Synchronized
     fun init(context: Context) {
         if (hlsEngine != null) return
@@ -53,6 +60,17 @@ object AppCore {
             health = dev.anime.search.ProviderHealth(File(context.filesDir, "provider-health.json")),
             cacheDir = File(context.filesDir, "anime-cache"),
         )
+        val app = context.applicationContext
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        downloadManager = DownloadManager(
+            root = File(app.noBackupFilesDir, "downloads"),
+            hls = engine,
+            playback = playback,
+            details = details,
+            ctx = ctx,
+            cacheDir = File(app.filesDir, "anime-cache"),
+            isMetered = { connectivity.isActiveNetworkMetered },
+        ).also { manager -> manager.onWork = { DownloadService.start(app) } }
     }
 
     /** Wrap an upstream URL for the in-process data source (subtitles, side files). */

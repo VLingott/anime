@@ -70,7 +70,8 @@ Priority order. P0 blocks reliability or can lose user data; P1 is expected prod
   - [ ] Pull on launch/resume/60 s while foreground; debounced push on pause/exit; offline queue.
   - [ ] Sync settings screen, last-sync status, manual sync, disconnect, cloud-data deletion.
   - [ ] Optional E2E encryption passphrase.
-- [ ] Downloads/offline playback with expiry and storage management.
+- [x] Downloads/offline playback with storage management ([docs/downloads.md](docs/downloads.md)).
+- [ ] Download expiry.
 - [ ] New-episode notifications (requires a cheap background refresh mechanism).
 - [ ] AniList write actions: rate, progress, watch status.
 - [ ] Desktop mini-player/PiP.
