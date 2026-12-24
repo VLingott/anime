@@ -103,7 +103,12 @@ internal fun DetailScreen(
             if (loading) showSkeleton = true
         }
         val view = withContext(Dispatchers.IO) {
-            runCatching { deps.core.series.load(id, deps.core.ctx, refresh = cached != null) }
+            runCatching {
+                deps.core.series.load(id, deps.core.ctx, refresh = cached != null) {
+                    detail = it
+                    loading = false
+                }
+            }
                 .onFailure { AppLog.w("series", "Could not load series $id", it) }
                 .getOrNull()
         }

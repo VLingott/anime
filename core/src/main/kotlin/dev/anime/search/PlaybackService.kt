@@ -27,9 +27,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -38,6 +44,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 private const val PLAY_CACHE_BYTES = 32L * 1024 * 1024
 private const val PLAY_URL_TTL = 90 * 60_000L
+private const val PLAY_REFRESH_AFTER = 10 * 60_000L
+private const val RESOLVE_DEDUPE_MS = 5_000L
+private const val PROVIDER_TIMEOUT_MS = 20_000L
 
 @Serializable
 private data class CachedPlay(
@@ -90,9 +99,7 @@ class PlaybackService(
     private val capabilityDisk = cacheDir?.let { DiskCache(File(it, "capabilities-v1"), 8L * 1024 * 1024) }
     private val cacheJson = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val refreshing = ConcurrentHashMap.newKeySet<String>()
-    private val locks = ConcurrentHashMap<String, Mutex>()
-    private val lastResolvedAt = ConcurrentHashMap<String, Long>()
+    private val inFlight = ConcurrentHashMap<String, StateFlow<Resolution>>()
 
     /** Provider ids turned off in Settings; skipped during resolve and probes. */
     @Volatile private var disabledProviders: Set<String> = emptySet()
@@ -102,6 +109,9 @@ class PlaybackService(
 
     /** Downloaded copy of an episode; wins over streaming. */
     @Volatile var offline: (suspend (Long, Int, Int) -> PlaySource?)? = null
+
+    /** False only for a source that is known to be dead; dead sources are never offered. */
+    @Volatile var playable: suspend (PlaySource) -> Boolean = { true }
 
     fun setDisabledProviders(ids: Set<String>) {
         disabledProviders = ids
@@ -119,81 +129,85 @@ class PlaybackService(
     internal fun activeProviders(): List<PlaybackProvider> =
         providers.filter { it.id !in disabledProviders && (adultContentAllowed || !it.adultOnly) }
 
+    /** All sources for an episode, once every provider has answered. */
     suspend fun play(
+        id: String,
+        season: Int,
+        episode: Int,
+        absoluteEpisode: Int? = null,
+        episodeTitle: String? = null,
+    ): PlayResponse = stream(id, season, episode, absoluteEpisode = absoluteEpisode, episodeTitle = episodeTitle).last()
+
+    /** Emits a growing source list as providers answer and completes when all of them have. */
+    fun stream(
         id: String,
         season: Int,
         episode: Int,
         forceRefresh: Boolean = false,
         absoluteEpisode: Int? = null,
         episodeTitle: String? = null,
-    ): PlayResponse {
+    ): Flow<PlayResponse> = flow {
         val animeId = id.trim().toLongOrNull()
-            ?: return PlayResponse(0, null, season, episode, error = "invalid id")
-        if (episode < 1 || episode > 9999) {
-            return PlayResponse(animeId, null, season, episode, error = "invalid episode")
+        if (animeId == null || episode !in 1..9999) {
+            val error = if (animeId == null) "invalid id" else "invalid episode"
+            emit(PlayResponse(animeId ?: 0, null, season, episode, error = error))
+            return@flow
         }
-
         offline?.invoke(animeId, season, episode)?.let {
-            return PlayResponse(animeId, null, season, episode, sources = listOf(it))
+            emit(PlayResponse(animeId, null, season, episode, sources = listOf(it)))
+            return@flow
         }
 
         val key = "$animeId|${season.coerceAtLeast(1)}|$episode"
-        if (!forceRefresh) {
-            val cached = hot[key] ?: readDisk(key)?.also { hot[key] = it }
-            if (cached != null) {
-                val age = System.currentTimeMillis() - cached.savedAt
-                if (age <= PLAY_URL_TTL) {
-                    refreshInBackground(key, animeId, season, episode, absoluteEpisode, episodeTitle)
-                    return present(cached.response)
-                }
-                val fresh = resolveLocked(key, animeId, season, episode, absoluteEpisode, episodeTitle)
-                return present(if (fresh.sources.isNotEmpty()) fresh else cached.response)
-            }
+        val cached = hot[key] ?: readDisk(key)?.also { hot[key] = it }
+        val age = System.currentTimeMillis() - (cached?.savedAt ?: 0L)
+        if (cached != null && age <= if (forceRefresh) RESOLVE_DEDUPE_MS else PLAY_URL_TTL) {
+            emit(present(cached.response))
+            if (age <= PLAY_REFRESH_AFTER) return@flow
+            val fresh = resolution(key, animeId, season, episode, absoluteEpisode, episodeTitle).first { it.complete }
+            if (fresh.response.sources.isNotEmpty()) emit(present(cached.response.extendedBy(fresh.response)))
+            return@flow
         }
 
-        return present(resolveLocked(key, animeId, season, episode, absoluteEpisode, episodeTitle))
+        resolution(key, animeId, season, episode, absoluteEpisode, episodeTitle).transformWhile { progress ->
+            val failed = progress.complete && progress.response.sources.isEmpty()
+            emit(if (failed && cached != null && !forceRefresh) cached.response else progress.response)
+            !progress.complete
+        }.collect { emit(present(it)) }
     }
 
-    private suspend fun resolveLocked(
+    /** Keeps the URLs already handed out and adds only sources that were not known yet. */
+    private fun PlayResponse.extendedBy(fresh: PlayResponse): PlayResponse = copy(
+        sources = sources + fresh.sources.filter { candidate ->
+            sources.none { it.id == candidate.id && it.name == candidate.name && it.languages == candidate.languages }
+        },
+    )
+
+    private class Resolution(val response: PlayResponse, val complete: Boolean)
+
+    /** One shared run per episode, independent of the caller, so a prewarm carries over into the player. */
+    private fun resolution(
         key: String,
         animeId: Long,
         season: Int,
         episode: Int,
         absoluteEpisode: Int?,
         episodeTitle: String?,
-    ): PlayResponse = locks.getOrPut(key) { Mutex() }.withLock {
-        if (System.currentTimeMillis() - (lastResolvedAt[key] ?: 0L) < 5_000) {
-            (hot[key] ?: readDisk(key))?.let { return@withLock it.response }
-        }
-        resolveAndStore(key, animeId, season, episode, absoluteEpisode, episodeTitle).also { resolved ->
-            if (resolved.sources.isNotEmpty()) lastResolvedAt[key] = System.currentTimeMillis()
-        }
-    }
-
-    private fun refreshInBackground(
-        key: String,
-        animeId: Long,
-        season: Int,
-        episode: Int,
-        absoluteEpisode: Int?,
-        episodeTitle: String?,
-    ) {
-        if (absoluteEpisode == null && episodeTitle == null) return
-        if (!refreshing.add(key)) return
+    ): StateFlow<Resolution> = inFlight.computeIfAbsent(key) {
+        val progress = MutableStateFlow(Resolution(PlayResponse(animeId, null, season, episode), complete = false))
         scope.launch {
-            try {
-                play(
-                    id = animeId.toString(),
-                    season = season,
-                    episode = episode,
-                    forceRefresh = true,
-                    absoluteEpisode = absoluteEpisode,
-                    episodeTitle = episodeTitle,
-                )
-            } finally {
-                refreshing.remove(key)
+            val response = try {
+                resolveAndStore(key, animeId, season, episode, absoluteEpisode, episodeTitle) {
+                    progress.value = Resolution(it, complete = false)
+                }
+            } catch (error: Exception) {
+                AppLog.w("playback", "Resolution failed for $key", error)
+                PlayResponse(animeId, null, season, episode, error = error.message ?: "no playable source")
             }
+            inFlight.remove(key)
+            progress.value = Resolution(response, complete = true)
         }
+        progress
     }
 
     private suspend fun resolveAndStore(
@@ -201,51 +215,50 @@ class PlaybackService(
         animeId: Long,
         season: Int,
         episode: Int,
-        absoluteEpisode: Int? = null,
-        episodeTitle: String? = null,
+        absoluteEpisode: Int?,
+        episodeTitle: String?,
+        onPartial: (PlayResponse) -> Unit,
     ): PlayResponse {
         val detail = details.byId(animeId.toString())
             ?: return PlayResponse(animeId, null, season, episode, error = "title not found")
 
         val ordered = health.ordered(activeProviders())
         var lastError: String? = null
-        val resolved = coroutineScope {
-            ordered.map { provider ->
-                async(Dispatchers.IO) {
-                    val t0 = System.nanoTime()
-                    val result = runCatching {
-                        provider.resolve(detail, season, episode, ctx, absoluteEpisode, episodeTitle)
-                    }
-                    val sources = result.getOrDefault(emptyList())
-                    val error = result.exceptionOrNull()?.message?.take(120)
-                        ?: result.exceptionOrNull()?.let { it::class.simpleName }
-                    health.record(provider.id, sources.isNotEmpty(), (System.nanoTime() - t0) / 1_000_000, error)
-                    if (sources.isEmpty() && error != null) AppLog.w("provider", provider.id + ": " + error)
-                    if (sources.isEmpty() && lastError == null && error != null) lastError = error
-                    sources
-                }
-            }.awaitAll()
-        }
-
-        val merged = resolved.flatten().distinctBy { it.url }
-        if (merged.isEmpty()) {
-            val errorResponse = PlayResponse(
-                id = animeId,
-                title = detail.title?.english ?: detail.title?.romaji,
-                season = season,
-                episode = episode,
-                error = lastError ?: "no playable source",
-            )
-            return errorResponse
-        }
-
-        val response = PlayResponse(
+        val answers = arrayOfNulls<List<PlaySource>>(ordered.size)
+        fun merged() = PlayResponse(
             id = animeId,
             title = detail.title?.english ?: detail.title?.romaji,
             season = season,
             episode = episode,
-            sources = merged,
+            sources = answers.flatMap { it.orEmpty() }.distinctBy { it.url },
         )
+        coroutineScope {
+            ordered.forEachIndexed { index, provider ->
+                launch {
+                    val t0 = System.nanoTime()
+                    val result = runCatching {
+                        withTimeout(PROVIDER_TIMEOUT_MS) {
+                            provider.resolve(detail, season, episode, ctx, absoluteEpisode, episodeTitle)
+                        }
+                    }
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000
+                    val offered = result.getOrDefault(emptyList())
+                    val sources = offered.map { source -> async { source.takeIf { playable(it) } } }.awaitAll().filterNotNull()
+                    val error = result.exceptionOrNull()?.let { it.message?.take(120) ?: it::class.simpleName }
+                        ?: "stream unavailable".takeIf { sources.isEmpty() && offered.isNotEmpty() }
+                    health.record(provider.id, sources.isNotEmpty(), elapsedMs, error)
+                    if (error != null) AppLog.w("provider", provider.id + ": " + error)
+                    synchronized(answers) {
+                        if (error != null) lastError = lastError ?: error
+                        answers[index] = sources
+                        if (sources.isNotEmpty()) onPartial(merged())
+                    }
+                }
+            }
+        }
+
+        val response = merged()
+        if (response.sources.isEmpty()) return response.copy(error = lastError ?: "no playable source")
         val cached = CachedPlay(System.currentTimeMillis(), response)
         hot[key] = cached
         runCatching {
@@ -306,24 +319,5 @@ class PlaybackService(
         return runCatching { cacheJson.decodeFromString<CachedPlay>(text) }
             .onFailure { AppLog.w("playback", "Ignoring unreadable play cache for $key", it) }
             .getOrNull()
-    }
-
-    /** Resolves a real episode per provider (not just a homepage probe) and records the outcome. */
-    suspend fun probe(animeId: Long = 154587L, season: Int = 1, episode: Int = 1) {
-        val detail = details.byId(animeId.toString()) ?: return
-        coroutineScope {
-            activeProviders().map { provider ->
-                async(Dispatchers.IO) {
-                    val t0 = System.nanoTime()
-                    val sources = runCatching { provider.resolve(detail, season, episode, ctx, null, null) }
-                    health.record(
-                        provider.id,
-                        sources.isSuccess && sources.getOrDefault(emptyList()).isNotEmpty(),
-                        (System.nanoTime() - t0) / 1_000_000,
-                        sources.exceptionOrNull()?.message,
-                    )
-                }
-            }.awaitAll()
-        }
     }
 }

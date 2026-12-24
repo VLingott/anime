@@ -24,7 +24,7 @@ object AppCore {
     @Volatile private var cacheDir: File? = null
     val aniList by lazy { AniListSource(cacheDir) }
     val tvmaze by lazy { TvmazeEpisodesSource() }
-    val details by lazy { Details(ctx) }
+    val details by lazy { Details(ctx, cacheDir) }
 
     @Volatile private var hlsEngine: HlsProxy? = null
 
@@ -59,7 +59,7 @@ object AppCore {
             urlTransform = { url -> BASE + url.substringAfter('?', "") },
             health = dev.anime.search.ProviderHealth(File(context.filesDir, "provider-health.json")),
             cacheDir = File(context.filesDir, "anime-cache"),
-        )
+        ).apply { playable = { engine.playable(it.url) } }
         val app = context.applicationContext
         val connectivity = app.getSystemService(ConnectivityManager::class.java)
         downloadManager = DownloadManager(

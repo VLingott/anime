@@ -1,5 +1,14 @@
 package dev.anime.desktop
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.nativeCanvas
+import dev.anime.web.singleVariant
+import java.util.concurrent.TimeUnit
+import okhttp3.Cache
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.jetbrains.skia.Rect as SkiaRect
+import org.jetbrains.skia.SamplingMode
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -70,9 +79,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.awt.image.BufferedImage
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
-import javax.imageio.ImageIO
 
 private const val UA =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -94,7 +101,7 @@ private object Core {
     val ctx: SourceContext by lazy { SourceContext(buildHttpClient(UA)) }
     val aniList: AniListSource by lazy { AniListSource(cacheDir) }
     val tvmaze: TvmazeEpisodesSource by lazy { TvmazeEpisodesSource() }
-    val details: Details by lazy { Details(ctx) }
+    val details: Details by lazy { Details(ctx, cacheDir) }
     val hls: HlsProxy by lazy {
         HlsProxy(
             ctx,
@@ -113,7 +120,7 @@ private object Core {
             },
             health = dev.anime.search.ProviderHealth(java.io.File(cacheDir, "provider-health.json")),
             cacheDir = cacheDir,
-        )
+        ).apply { playable = { hls.playable(it.url) } }
     }
 
     val downloads: DownloadManager by lazy {
@@ -155,7 +162,11 @@ private object Core {
                 }.onFailure { AppLog.w("hls", "Proxy request failed", it) }.getOrNull()
             } ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "gone")
             return when (result) {
-                is HlsProxy.Result.Playlist -> newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", result.text)
+                is HlsProxy.Result.Playlist -> {
+                    val variant = session.parameters["variant"]?.firstOrNull()
+                    val text = if (variant == null) result.text else singleVariant(result.text, variant.toLongOrNull())
+                    newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", text)
+                }
                 is HlsProxy.Result.FileData -> newFixedLengthResponse(
                     Response.Status.OK, result.contentType, result.file.inputStream(), result.file.length(),
                 )
@@ -194,8 +205,21 @@ private object DesktopProgress : dev.anime.ui.ProgressStore {
 }
 
 private object DesktopImages : ImageHost {
-    private val cache = ByteLruCache<String, ImageBitmap>(64L * 1024 * 1024) { bitmap ->
+    private val cache = ByteLruCache<String, ImageBitmap>(128L * 1024 * 1024) { bitmap ->
         bitmap.width.toLong() * bitmap.height * 4
+    }
+
+    /** Cover and still URLs are immutable, so the disk copy never needs revalidation. */
+    private val http by lazy {
+        OkHttpClient.Builder()
+            .cache(Cache(java.io.File(Core.cacheDir, "images"), 256L * 1024 * 1024))
+            .callTimeout(20, TimeUnit.SECONDS)
+            .addNetworkInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (!response.isSuccessful) response
+                else response.newBuilder().removeHeader("Pragma").header("Cache-Control", "max-age=31536000").build()
+            }
+            .build()
     }
 
     @Composable
@@ -205,11 +229,9 @@ private object DesktopImages : ImageHost {
             if (url == null || bitmap != null) return@LaunchedEffect
             bitmap = withContext(Dispatchers.IO) {
                 runCatching {
-                    val connection = URL(url).openConnection()
-                    connection.connectTimeout = 8_000
-                    connection.readTimeout = 15_000
-                    connection.getInputStream().use { input ->
-                        ImageIO.read(input)?.toComposeImageBitmap()
+                    http.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                        check(response.isSuccessful) { "HTTP ${response.code}" }
+                        org.jetbrains.skia.Image.makeFromEncoded(response.body.bytes()).use { it.toComposeImageBitmap() }
                     }
                 }.onFailure { AppLog.w("images", "Could not load image", it) }.getOrNull()
             }?.also { cache.put(url, it) }
@@ -335,6 +357,7 @@ private class DesktopPlayerHost(
             onDispose {
                 engine?.close()
                 engine = null
+                frame = null
             }
         }
 
@@ -343,13 +366,20 @@ private class DesktopPlayerHost(
                 .onSizeChanged { size = it },
             contentAlignment = androidx.compose.ui.Alignment.Center,
         ) {
-            val image = frame
-            if (image != null) {
-                Image(
-                    bitmap = image.toComposeImageBitmap(),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit,
+            Canvas(Modifier.fillMaxSize()) {
+                val image = frame ?: return@Canvas
+                val scale = minOf(this.size.width / image.width, this.size.height / image.height)
+                val width = image.width * scale
+                val height = image.height * scale
+                val left = (this.size.width - width) / 2
+                val top = (this.size.height - height) / 2
+                drawContext.canvas.nativeCanvas.drawImageRect(
+                    image,
+                    SkiaRect.makeWH(image.width.toFloat(), image.height.toFloat()),
+                    SkiaRect.makeXYWH(left, top, width, height),
+                    if (scale == 1f) SamplingMode.DEFAULT else SamplingMode.MITCHELL,
+                    null,
+                    true,
                 )
             }
         }
@@ -553,14 +583,6 @@ fun main() {
     }
     Core.startProxy()
     Core.downloads
-    kotlinx.coroutines.GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-        kotlinx.coroutines.delay(20_000)
-        while (true) {
-            runCatching { Core.playback.probe() }
-                .onFailure { AppLog.w("provider", "Provider health probe failed", it) }
-            kotlinx.coroutines.delay(15 * 60_000L)
-        }
-    }
     val updateChecker = DesktopUpdateChecker(appVersion)
     application {
         val windowState = rememberWindowState(width = 1280.dp, height = 860.dp)

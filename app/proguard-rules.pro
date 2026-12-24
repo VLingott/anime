@@ -1,0 +1,4 @@
+-dontobfuscate
+-dontwarn org.slf4j.**
+-dontwarn java.lang.management.**
+-dontwarn com.google.re2j.**

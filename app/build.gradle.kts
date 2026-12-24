@@ -27,6 +27,15 @@ android {
         buildConfig = true
     }
 
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
     sourceSets["main"].kotlin.srcDir("../ui/src")
     sourceSets["main"].res.srcDir("../ui/res")
 

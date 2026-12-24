@@ -32,11 +32,12 @@ echo "Checking Anime $VERSION ($CODE)"
 ./ci/check.sh
 
 echo "Building Anime $VERSION ($CODE)"
-./gradlew :app:assembleDebug :desktop:createDistributable
+./gradlew :app:assembleRelease :desktop:createDistributable
+./ci/cds.sh
 
 rm -rf dist
 mkdir -p dist
-cp app/build/outputs/apk/debug/app-debug.apk "dist/anime-$VERSION.apk"
+cp app/build/outputs/apk/release/app-release.apk "dist/anime-$VERSION.apk"
 tar -czf "dist/anime-linux-$VERSION.tar.gz" -C desktop/build/compose/binaries/main/app Anime
 
 if [[ "${1:-}" == "--bump" ]]; then

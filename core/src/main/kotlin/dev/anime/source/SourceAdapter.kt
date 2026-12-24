@@ -9,6 +9,7 @@ import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.request.header
 import io.ktor.http.HttpHeaders
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import java.util.concurrent.TimeUnit
 
 /** Shared per-request state handed to every adapter. */
@@ -21,6 +22,12 @@ fun buildHttpClient(userAgent: String): HttpClient = HttpClient(OkHttp) {
     engine {
         config {
             retryOnConnectionFailure(true)
+            dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 128
+                    maxRequestsPerHost = 16
+                },
+            )
             connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
         }
     }

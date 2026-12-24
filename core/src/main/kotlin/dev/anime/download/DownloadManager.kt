@@ -116,6 +116,7 @@ class DownloadManager(
     @Volatile var onWork: () -> Unit = {}
 
     private var runningKey: String? = null
+    @Volatile private var lastProgressAt = 0L
     private var running: Job? = null
     private val doomed = mutableSetOf<String>()
 
@@ -299,6 +300,9 @@ class DownloadManager(
             maxHeight = options.maxHeight,
             parallel = options.parallel.coerceIn(1, 6),
         ) { done, total, bytes ->
+            val now = System.currentTimeMillis()
+            if (done != 0 && done != total && now - lastProgressAt < 250) return@run
+            lastProgressAt = now
             update(key, persist = false) { it.copy(done = done, total = total, bytes = bytes) }
         }
         val subtitles = saveSubtitles(directory, queued, source)

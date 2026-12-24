@@ -49,6 +49,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.session.MediaSession
@@ -142,14 +143,6 @@ class MainActivity : ComponentActivity() {
         }
         AppCore.init(applicationContext)
         ProgressStore.init(applicationContext)
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
-            kotlinx.coroutines.delay(20_000)
-            while (true) {
-                runCatching { AppCore.playback.probe() }
-                    .onFailure { AppLog.w("provider", "Provider health probe failed", it) }
-                kotlinx.coroutines.delay(15 * 60_000L)
-            }
-        }
         if (AppCore.downloads.hasWork) DownloadService.start(applicationContext)
         lifecycleScope.launch {
             AppCore.downloads.items.first { items -> items.any { it.state != DownloadState.DONE } }
@@ -308,6 +301,9 @@ internal class AndroidPlayerHost(private val activity: Activity) : PlayerHost {
                     true,
                 )
                 .setHandleAudioBecomingNoisy(true)
+                .setLoadControl(
+                    DefaultLoadControl.Builder().setBufferDurationsMs(30_000, 60_000, 1_000, 2_000).build(),
+                )
                 .build()
         }
         val session = remember(player) { AndroidSession(player) }

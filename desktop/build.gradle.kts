@@ -42,6 +42,7 @@ compose.desktop {
             "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
             "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
             "-Danime.version=$appVersion",
+            "-XX:SharedArchiveFile=\$APPDIR/anime.jsa",
         )
         nativeDistributions {
             packageName = "Anime"

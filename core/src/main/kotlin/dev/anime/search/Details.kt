@@ -1,5 +1,6 @@
 package dev.anime.search
 
+import dev.anime.cache.DiskCache
 import dev.anime.model.DetailCharacter
 import dev.anime.model.DetailResult
 import dev.anime.model.DetailTag
@@ -18,6 +19,8 @@ import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import java.io.File
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -37,7 +40,8 @@ internal fun airedEpisodeCount(status: String?, nextAiringEpisode: Int?): Int? {
     return aired.takeIf { it >= 1 }
 }
 
-class Details(private val ctx: SourceContext) {
+class Details(private val ctx: SourceContext, cacheDir: File? = null) {
+    private val disk = cacheDir?.let { DiskCache(File(it, "details-v1"), 8L * 1024 * 1024) }
     private val hot = Collections.synchronizedMap(
         object : LinkedHashMap<String, DetailResult>(128, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DetailResult>?) = size > 256
@@ -45,14 +49,22 @@ class Details(private val ctx: SourceContext) {
     )
     private val locks = ConcurrentHashMap<String, Mutex>()
 
-    suspend fun byId(rawId: String): DetailResult? {
+    /** Cached copy when there is one; [refresh] asks AniList first and falls back to the cache. */
+    suspend fun byId(rawId: String, refresh: Boolean = false): DetailResult? {
         val id = rawId.trim().toIntOrNull() ?: return null
         val key = id.toString()
-        hot[key]?.let { return it }
+        if (!refresh) cached(key)?.let { return it }
         return locks.getOrPut(key) { Mutex() }.withLock {
-            hot[key]?.let { return@withLock it }
-            fetch(id)?.also { hot[key] = it }
+            if (!refresh) cached(key)?.let { return@withLock it }
+            val fresh = fetch(id) ?: return@withLock cached(key)
+            hot[key] = fresh
+            disk?.write(key, Jsonx.encodeToString(fresh))
+            fresh
         }
+    }
+
+    private fun cached(key: String): DetailResult? = hot[key] ?: disk?.read(key)?.let { text ->
+        runCatching { Jsonx.decodeFromString<DetailResult>(text) }.getOrNull()?.also { hot[key] = it }
     }
 
     private suspend fun fetch(id: Int): DetailResult? {

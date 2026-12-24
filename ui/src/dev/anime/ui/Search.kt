@@ -23,7 +23,6 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -84,9 +83,21 @@ private val SearchFilters.summary: String
         if (minScore > 0) add("Score $minScore+")
     }.joinToString(" · ")
 
+/** Survives leaving the screen, so coming back from a series keeps results and scroll position. */
+internal class SearchState {
+    var hits by mutableStateOf<List<SearchHit>>(emptyList())
+    var loadedFilters by mutableStateOf<SearchFilters?>(null)
+    var endReached by mutableStateOf(false)
+    var page by mutableStateOf(1)
+    var includeAdult = false
+    var loadedAt = 0L
+    val gridState = LazyGridState()
+}
+
 @Composable
 internal fun SearchScreen(
     deps: Deps,
+    state: SearchState,
     filters: SearchFilters,
     includeAdult: Boolean,
     titleLanguage: TitleLanguage,
@@ -114,18 +125,18 @@ internal fun SearchScreen(
         page = pageNumber,
     )
 
-    var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var hits by state::hits
+    var loadedFilters by state::loadedFilters
+    var endReached by state::endReached
+    var page by state::page
+    val gridState = state.gridState
     var loading by remember { mutableStateOf(true) }
     var showSkeleton by remember { mutableStateOf(false) }
-    var loadedFilters by remember { mutableStateOf<SearchFilters?>(null) }
     var loadingMore by remember { mutableStateOf(false) }
-    var endReached by remember { mutableStateOf(false) }
-    var page by remember { mutableStateOf(1) }
     var error by remember { mutableStateOf<String?>(null) }
     var tagCatalog by remember { mutableStateOf<List<AniListTag>>(emptyList()) }
     var tagLoading by remember { mutableStateOf(false) }
     var genreCatalog by remember { mutableStateOf(AniListSource.GENRES) }
-    val gridState = rememberLazyGridState()
 
     LaunchedEffect(filters.showFilters) {
         if (!filters.showFilters) return@LaunchedEffect
@@ -162,27 +173,29 @@ internal fun SearchScreen(
         }.onFailure { AppLog.w("search", "Search request failed", it) }.getOrDefault(emptyList())
     }
 
-    // Show page-1 disk cache instantly; the search effect below still refreshes it.
-    LaunchedEffect(Unit) {
-        val cached = withContext(Dispatchers.IO) {
-            runCatching { deps.core.aniList.peekPage1(filterFor(1)) }.getOrNull()
-        }
-        if (!cached.isNullOrEmpty() && hits.isEmpty()) {
-            hits = cached
-            loadedFilters = filters.copy(showFilters = false)
-            endReached = cached.size < 30
-            showSkeleton = false
-        }
-    }
-
     LaunchedEffect(filters.copy(showFilters = false), includeAdult) {
         val requestFilters = filters.copy(showFilters = false)
+        val now = System.currentTimeMillis()
+        if (loadedFilters == requestFilters && state.includeAdult == includeAdult &&
+            hits.isNotEmpty() && now - state.loadedAt < 5 * 60_000L
+        ) {
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         showSkeleton = false
         loadingMore = false
         endReached = false
         error = null
         page = 1
+        val cached = withContext(Dispatchers.IO) {
+            runCatching { deps.core.aniList.peekPage1(filterFor(1)) }.getOrNull()
+        }
+        if (!cached.isNullOrEmpty()) {
+            hits = cached
+            loadedFilters = requestFilters
+            runCatching { gridState.scrollToItem(0) }
+        }
         delay(280)
         val skeletonTimer = launch {
             delay(350)
@@ -198,11 +211,14 @@ internal fun SearchScreen(
                 page = 2
                 endReached = hits.size < 30
             } else {
+                val unchanged = hits == next
                 hits = next
                 loadedFilters = requestFilters
+                state.includeAdult = includeAdult
+                state.loadedAt = System.currentTimeMillis()
                 endReached = next.size < 30
                 page = 2
-                runCatching { gridState.scrollToItem(0) }
+                if (!unchanged) runCatching { gridState.scrollToItem(0) }
             }
         }.onFailure { failure ->
             if (hits.isEmpty()) error = failure.message ?: "search failed"

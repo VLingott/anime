@@ -5,18 +5,23 @@ import dev.anime.util.AppLog
 import dev.anime.source.play.AllAnimeProvider
 import dev.anime.source.play.FlixCloud
 import io.ktor.client.plugins.timeout
-import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -28,10 +33,12 @@ private val SHA1 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-1") 
 private val URI_ATTR = Regex("""URI="([^"]*)"""")
 private val ENC_DEC_URL = Regex("""[?&]url=([^&]+)""")
 
+private const val PREFETCH_SEGMENTS = 2
+private const val PLAYABLE_TIMEOUT_MS = 5_000L
 private const val PLAYLIST_TIMEOUT_MS = 20_000L
 private const val SEGMENT_TIMEOUT_MS = 25_000L
-private const val MASTER_PLAYLIST_TTL_MS = 60_000L
-private const val MEDIA_PLAYLIST_TTL_MS = 1_500L
+private const val FIXED_PLAYLIST_TTL_MS = 60_000L
+private const val LIVE_PLAYLIST_TTL_MS = 1_500L
 
 class HlsProxy(
     private val ctx: SourceContext,
@@ -48,6 +55,8 @@ class HlsProxy(
     private data class PlaylistEntry(val text: String, val at: Long, val ttlMs: Long)
 
     private val root = File(dir).apply { mkdirs() }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val successors = ConcurrentHashMap<String, String>()
     private val gate = Semaphore(8)
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<File?>>()
     private val targets = ConcurrentHashMap<String, String>()
@@ -106,18 +115,41 @@ class HlsProxy(
         return params["u"]?.let { resolveTarget(it) } ?: params["link"]?.let { decryptedUrl(it) }
     }
 
+    /** False when the playlist or the first segment is refused; slow or unverifiable sources count as playable. */
+    suspend fun playable(sourceUrl: String): Boolean {
+        if (!sourceUrl.contains("?u=")) return true
+        return withTimeoutOrNull(PLAYABLE_TIMEOUT_MS) {
+            try {
+                var url = upstream(sourceUrl) ?: return@withTimeoutOrNull false
+                repeat(2) {
+                    if (!isPlaylistPath(url)) return@repeat
+                    val text = playlist(url)?.text ?: return@withTimeoutOrNull false
+                    val entry = singleVariant(text, null).lineSequence().map { it.trim() }
+                        .firstOrNull { it.isNotEmpty() && !it.startsWith("#") } ?: return@withTimeoutOrNull false
+                    url = upstream(entry) ?: return@withTimeoutOrNull false
+                }
+                request(url, PLAYABLE_TIMEOUT_MS) { it.status.value in 200..299 }
+            } catch (error: IOException) {
+                AppLog.w("hls", "Source check failed", error)
+                false
+            }
+        } ?: true
+    }
+
+    private suspend fun <T> request(url: String, timeoutMs: Long, block: suspend (HttpResponse) -> T): T =
+        ctx.http.prepareGet(url) {
+            timeout { requestTimeoutMillis = timeoutMs + 2_000 }
+            header(HttpHeaders.UserAgent, UA)
+            header(HttpHeaders.Accept, "*/*")
+            val (origin, referer) = headersFor(url)
+            header(HttpHeaders.Origin, origin)
+            header(HttpHeaders.Referrer, referer)
+        }.execute(block)
+
     /** Unrewritten upstream text plus the URL its relative references resolve against. */
     suspend fun upstreamText(url: String): Pair<String, String>? {
         val text = withTimeoutOrNull(PLAYLIST_TIMEOUT_MS) {
-            val response = ctx.http.get(url) {
-                timeout { requestTimeoutMillis = PLAYLIST_TIMEOUT_MS + 2_000 }
-                header(HttpHeaders.UserAgent, UA)
-                header(HttpHeaders.Accept, "*/*")
-                val (origin, referer) = headersFor(url)
-                header(HttpHeaders.Origin, origin)
-                header(HttpHeaders.Referrer, referer)
-            }
-            if (response.status.value in 200..299) response.bodyAsText() else null
+            request(url, PLAYLIST_TIMEOUT_MS) { if (it.status.value in 200..299) it.bodyAsText() else null }
         } ?: return null
         return text to effectiveBase(url)
     }
@@ -134,9 +166,20 @@ class HlsProxy(
         if (isPlaylistPath(url) || url in forcedPlaylists) {
             return handle(url)
         }
+        prefetchAfter(url)
         val file = cachedFile(url) ?: return null
         val contentType = if (isKeyPath(url)) "application/octet-stream" else "video/mp2t"
         return Result.FileData(file, contentType)
+    }
+
+    /** Players request segments one by one; fetching the following ones early hides host latency. */
+    private fun prefetchAfter(url: String) {
+        var next = successors[url]
+        repeat(PREFETCH_SEGMENTS) {
+            val target = next ?: return
+            if (File(root, sha1(target) + ".bin").length() == 0L) scope.launch { cachedFile(target) }
+            next = successors[target]
+        }
     }
 
     suspend fun handle(rawUrl: String): Result? {
@@ -163,10 +206,10 @@ class HlsProxy(
         try {
             result = fetchPlaylist(url)
             if (result != null) {
-                val ttl = if (result.text.contains("#EXT-X-STREAM-INF")) {
-                    MASTER_PLAYLIST_TTL_MS
+                val ttl = if (result.text.contains("#EXT-X-STREAM-INF") || result.text.contains("#EXT-X-ENDLIST")) {
+                    FIXED_PLAYLIST_TTL_MS
                 } else {
-                    MEDIA_PLAYLIST_TTL_MS
+                    LIVE_PLAYLIST_TTL_MS
                 }
                 synchronized(playlistCache) {
                     playlistCache[url] = PlaylistEntry(result.text, System.currentTimeMillis(), ttl)
@@ -246,6 +289,8 @@ class HlsProxy(
     }
 
     private fun rewritePlaylist(text: String, base: String): String {
+        val master = text.contains("#EXT-X-STREAM-INF")
+        var previous: String? = null
         return text.lineSequence().joinToString("\n") { line ->
             val t = line.trim()
             when {
@@ -259,7 +304,14 @@ class HlsProxy(
                     }
                 }
                 t.isEmpty() || t.startsWith("#") -> line
-                else -> proxyPath(resolve(base, t))
+                else -> {
+                    val absolute = resolve(base, t)
+                    if (!master) {
+                        previous?.takeIf { it != absolute }?.let { successors[it] = absolute }
+                        previous = absolute
+                    }
+                    proxyPath(absolute)
+                }
             }
         }
     }
@@ -310,15 +362,8 @@ class HlsProxy(
         val decoded = File(file.parentFile, file.name + ".decoded")
         val downloaded = withTimeoutOrNull(SEGMENT_TIMEOUT_MS) {
             gate.withPermit {
-                ctx.http.prepareGet(url) {
-                    timeout { requestTimeoutMillis = SEGMENT_TIMEOUT_MS + 2_000 }
-                    header(HttpHeaders.UserAgent, UA)
-                    header(HttpHeaders.Accept, "*/*")
-                    val (origin, referer) = headersFor(url)
-                    header(HttpHeaders.Origin, origin)
-                    header(HttpHeaders.Referrer, referer)
-                }.execute { response ->
-                    if (response.status.value !in 200..299) return@execute false
+                request(url, SEGMENT_TIMEOUT_MS) { response ->
+                    if (response.status.value !in 200..299) return@request false
                     val channel = response.bodyAsChannel()
                     val buffer = ByteArray(64 * 1024)
                     var written = 0L
@@ -327,7 +372,7 @@ class HlsProxy(
                             val read = channel.readAvailable(buffer, 0, buffer.size)
                             if (read <= 0) break
                             written += read
-                            if (written > maxSegmentBytes) return@execute false
+                            if (written > maxSegmentBytes) return@request false
                             output.write(buffer, 0, read)
                         }
                     }

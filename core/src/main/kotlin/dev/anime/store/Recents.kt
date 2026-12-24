@@ -5,6 +5,7 @@ import kotlinx.serialization.encodeToString
 import dev.anime.util.AppLog
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.concurrent.Executors
 
 @Serializable
 data class RecentSeries(
@@ -52,15 +53,35 @@ class FileRecentsStore(private val file: File, private val limit: Int = 20) : Re
         save(list.filterNot { it.id == id })
     }
 
-    private fun load(): MutableList<RecentSeries> = runCatching {
-        json.decodeFromString<List<RecentSeries>>(file.readText()).toMutableList()
-    }.onFailure { AppLog.w("recents", "Could not read watch history from ${file.name}", it) }
-        .getOrDefault(mutableListOf())
+    private var entries: List<RecentSeries>? = null
+
+    private fun load(): MutableList<RecentSeries> {
+        val current = entries ?: read().also { entries = it }
+        return current.toMutableList()
+    }
+
+    private fun read(): List<RecentSeries> {
+        if (!file.isFile) return emptyList()
+        return runCatching { json.decodeFromString<List<RecentSeries>>(file.readText()) }
+            .onFailure { AppLog.w("recents", "Could not read watch history from ${file.name}", it) }
+            .getOrDefault(emptyList())
+    }
 
     private fun save(list: List<RecentSeries>) {
-        runCatching {
-            file.parentFile?.mkdirs()
-            file.writeText(json.encodeToString(list))
-        }.onFailure { AppLog.e("recents", "Could not save watch history to ${file.name}", it) }
+        entries = list
+        writer.execute {
+            runCatching {
+                file.parentFile?.mkdirs()
+                val temp = File(file.path + ".part")
+                temp.writeText(json.encodeToString(list))
+                check(temp.renameTo(file)) { "rename failed" }
+            }.onFailure { AppLog.e("recents", "Could not save watch history to ${file.name}", it) }
+        }
+    }
+
+    private companion object {
+        val writer = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "recents-save").apply { isDaemon = true }
+        }
     }
 }

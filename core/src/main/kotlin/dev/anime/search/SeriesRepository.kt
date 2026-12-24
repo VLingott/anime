@@ -55,11 +55,18 @@ class SeriesRepository(
         return view
     }
 
-    suspend fun load(id: Long, ctx: SourceContext, refresh: Boolean = false): SeriesView? {
+    /** [onDetail] receives the AniList part before the slower episode lookup finishes. */
+    suspend fun load(
+        id: Long,
+        ctx: SourceContext,
+        refresh: Boolean = false,
+        onDetail: (DetailResult) -> Unit = {},
+    ): SeriesView? {
         if (!refresh || recentlyFetched(id)) peek(id)?.let { return it }
         return locks.getOrPut(id) { Mutex() }.withLock {
             if (!refresh || recentlyFetched(id)) peek(id)?.let { return@withLock it }
-            val detail = details.byId(id.toString()) ?: return@withLock null
+            val detail = details.byId(id.toString(), refresh) ?: return@withLock null
+            onDetail(detail)
             val seasons = if (detail.format != "MOVIE") {
                 val names = listOfNotNull(detail.title?.romaji, detail.title?.english, detail.title?.native) + detail.synonyms
                 val searchNames = names.flatMap { name ->

@@ -25,6 +25,7 @@ import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.Pixmap
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -157,6 +158,8 @@ internal class MpvEngine(
         }
     }
 
+    @Volatile private var videoWidth = 0
+    @Volatile private var videoHeight = 0
     @Volatile private var reqWidth = widgetWidth.coerceAtLeast(2)
     @Volatile private var reqHeight = widgetHeight.coerceAtLeast(2)
 
@@ -226,8 +229,9 @@ internal class MpvEngine(
         return rc
     }
 
-    private fun loadFile() {
-        command("loadfile", url, "replace")
+    private fun loadFile(variant: String = "auto") {
+        val target = if (url.startsWith("http") && url.contains('?')) "$url&variant=$variant" else url
+        command("loadfile", target, "replace")
     }
 
     private fun renderLoop() {
@@ -239,6 +243,13 @@ internal class MpvEngine(
         var stride = 0
         var info: ImageInfo? = null
         var forceRender = true
+
+        /** Upscaling is left to the GPU: never render more pixels than the video has. */
+        fun targetSize(): Pair<Int, Int> {
+            val fit = minOf(reqWidth.toDouble() / videoWidth, reqHeight.toDouble() / videoHeight)
+            if (videoWidth <= 0 || videoHeight <= 0 || fit <= 1.0) return reqWidth to reqHeight
+            return (reqWidth / fit).roundToInt().coerceAtLeast(2) to (reqHeight / fit).roundToInt().coerceAtLeast(2)
+        }
 
         fun setupSize(width: Int, height: Int) {
             renderW = width
@@ -283,7 +294,8 @@ internal class MpvEngine(
                     pendingFrame = false
                 }
                 if (closed) break
-                if (reqWidth != renderW || reqHeight != renderH) setupSize(reqWidth, reqHeight)
+                val (targetW, targetH) = targetSize()
+                if (targetW != renderW || targetH != renderH) setupSize(targetW, targetH)
                 val ctx = renderContext ?: continue
                 val flags = lib.mpv_render_context_update(ctx)
                 if (flags and UPDATE_FRAME == 0L && !forceRender) continue
@@ -301,8 +313,7 @@ internal class MpvEngine(
                 params.setInt(64, 0); params.setPointer(72, null)
                 val rc = lib.mpv_render_context_render(ctx, params)
                 if (rc < 0) continue
-                val bytes = b.getByteArray(0, stride * renderH)
-                publishFrame(Image.makeRaster(imageInfo, bytes, stride))
+                publishFrame(Image.makeFromPixmap(Pixmap.make(imageInfo, Pointer.nativeValue(b), stride)))
             }
         } catch (t: Throwable) {
             if (!closed) reportError(t.message ?: "render failed")
@@ -369,6 +380,8 @@ internal class MpvEngine(
         }
         val duration = getProperty("duration")?.toDoubleOrNull()
         if (duration != null && duration > 0) durationMs = (duration * 1000).roundToLong()
+        videoWidth = getProperty("dwidth")?.toIntOrNull() ?: videoWidth
+        videoHeight = getProperty("dheight")?.toIntOrNull() ?: videoHeight
         val paused = getProperty("pause")
         if (paused != null) playing = paused == "no" && !ended
         val cachePause = getProperty("paused-for-cache")
@@ -458,14 +471,11 @@ internal class MpvEngine(
     override fun selectResolution(id: String) {
         if (closed || resolutions.size <= 1) return
         if (id == activeResolutionId) return
-        runCatching {
-            lib.mpv_set_property_string(handle, "hls-bitrate", if (id == "auto") "max" else id)
-        }
         pendingSeekMs = positionMs
         activeResolutionId = id
         resolutions = resolutions.map { it.copy(selected = it.id == id) }
         ended = false
-        command("loadfile", url, "replace")
+        loadFile(id)
     }
 
     private fun reportError(message: String) {
@@ -514,9 +524,11 @@ internal class MpvEngine(
         if (durationMs > 0) onProgress(positionMs, durationMs)
         closed = true
         synchronized(lock) { lock.notifyAll() }
-        runCatching { renderThread.join(2500) }
-        runCatching { eventThread.join(1000) }
-        runCatching { lib.mpv_terminate_destroy(handle) }
+        Thread({
+            runCatching { renderThread.join(2500) }
+            runCatching { eventThread.join(1000) }
+            runCatching { lib.mpv_terminate_destroy(handle) }
+        }, "mpv-close").start()
     }
 }
 

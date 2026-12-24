@@ -57,6 +57,8 @@ import androidx.compose.ui.unit.dp
 import dev.anime.download.DownloadState
 import dev.anime.source.AniListSource
 import dev.anime.util.absoluteEpisodeIndex
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 internal data class PlayerArgs(
     val id: Long,
@@ -147,6 +149,7 @@ fun App(deps: Deps) {
 private fun AppContent(deps: Deps) {
     val preferences = remember { Preferences(deps.progress, deps.core.playback) }
     var filters by remember { mutableStateOf(SearchFilters()) }
+    val searchState = remember { SearchState() }
     var section by rememberSaveable { mutableStateOf(Section.HOME) }
     var selected by rememberSaveable { mutableStateOf<Long?>(null) }
     var player by rememberSaveable(stateSaver = PlayerArgsSaver) { mutableStateOf<PlayerArgs?>(null) }
@@ -193,6 +196,7 @@ private fun AppContent(deps: Deps) {
             )
             section == Section.SEARCH -> SearchScreen(
                 deps = deps,
+                state = searchState,
                 filters = filters,
                 includeAdult = !preferences.hideAdult,
                 titleLanguage = preferences.titleLanguage,
@@ -265,8 +269,9 @@ private fun Shell(
     onSection: (Section) -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val items by deps.core.downloads.items.collectAsState()
-    val pending = items.count { it.state != DownloadState.DONE }
+    val pending by remember {
+        deps.core.downloads.items.map { items -> items.count { it.state != DownloadState.DONE } }.distinctUntilChanged()
+    }.collectAsState(0)
     fun badge(target: Section) = if (target == Section.DOWNLOADS) pending else 0
 
     if (LocalWide.current) {

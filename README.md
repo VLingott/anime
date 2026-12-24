@@ -30,7 +30,7 @@ Native anime app with one shared Kotlin/Compose UI for Android and Linux desktop
 
 ## Release (local only)
 
-No GitHub-hosted CI is used. Releases are built and uploaded from this machine:
+No GitHub-hosted CI is used. Releases are built and uploaded from this machine (needs `xvfb-run`):
 
 ```bash
 ./ci/release.sh          # build current version.properties and publish

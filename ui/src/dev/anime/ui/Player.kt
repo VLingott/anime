@@ -24,7 +24,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,14 +66,17 @@ import dev.anime.store.RecentSeries
 import dev.anime.util.AppLog
 import dev.anime.util.nextEpisode
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+
+private const val LANGUAGE_WAIT_MS = 5_000L
+private const val START_TIMEOUT_MS = 12_000L
+
+private fun PlaySource.speaks(language: String): Boolean = languages.any { it.equals(language, ignoreCase = true) }
 
 @Composable
 internal fun PlayerOverlay(
@@ -80,7 +90,8 @@ internal fun PlayerOverlay(
     val onlineSubtitles = preferences.onlineSubtitles
     deps.back.Back { onClose() }
     var sources by remember(args) { mutableStateOf<List<PlaySource>>(emptyList()) }
-    var index by remember(args) { mutableStateOf(0) }
+    var index by remember(args) { mutableStateOf(-1) }
+    var failedUrls by remember(args) { mutableStateOf<Set<String>>(emptySet()) }
     var status by remember(args) { mutableStateOf("") }
     var failed by remember(args) { mutableStateOf(false) }
     var resolving by remember(args) { mutableStateOf(true) }
@@ -195,9 +206,11 @@ internal fun PlayerOverlay(
     }
 
     val downloads = deps.core.downloads
-    val downloadItems by downloads.items.collectAsState()
+    val currentDownload by remember(args) {
+        val key = downloadKey(args.id, args.season, args.episode)
+        downloads.items.map { items -> items.firstOrNull { it.key == key } }.distinctUntilChanged()
+    }.collectAsState(null)
     val downloadSettings by downloads.settings.collectAsState()
-    val currentDownload = downloadItems.firstOrNull { it.key == downloadKey(args.id, args.season, args.episode) }
 
     LaunchedEffect(args, sources.isNotEmpty(), downloadSettings.autoNext) {
         val count = downloadSettings.autoNext
@@ -251,61 +264,76 @@ internal fun PlayerOverlay(
     LaunchedEffect(args, resolveAttempt) {
         resolving = true
         recordRecent(resumeFrom, 0L)
-        val resp = withContext(Dispatchers.IO) {
-            runCatching {
-                deps.core.playback.play(
-                    args.id.toString(),
-                    args.season,
-                    args.episode,
-                    forceRefresh = resolveAttempt > 0,
-                    absoluteEpisode = args.absoluteEpisode,
-                    episodeTitle = args.episodeTitle,
-                )
-            }.onFailure {
-                AppLog.w("playback", "Play resolution failed for ${args.id} S${args.season} E${args.episode}", it)
-            }.getOrNull()
-        }
-        sources = resp?.sources.orEmpty()
         val preferred = deps.progress.audioPreference(args.id) ?: deps.progress.defaultAudioLanguage()
-        val preferredIndex = sources.indexOfFirst { source ->
-            source.languages.any { it.equals(preferred, ignoreCase = true) }
-        }
-        index = preferredIndex.coerceAtLeast(0)
-        failed = sources.isEmpty()
-        resolving = false
-        status = if (sources.isEmpty()) (resp?.error ?: "No playable source.") else ""
+        var error: String? = null
 
-        if (sources.isNotEmpty()) {
-            delay(900)
-            val fresh = withContext(Dispatchers.IO) {
-                runCatching {
-                    deps.core.playback.play(
-                        args.id.toString(),
-                        args.season,
-                        args.episode,
-                        forceRefresh = true,
-                        absoluteEpisode = args.absoluteEpisode,
-                        episodeTitle = args.episodeTitle,
-                    )
-                }.onFailure {
-                    AppLog.w("playback", "Play source refresh failed for ${args.id} S${args.season} E${args.episode}", it)
-                }.getOrNull()
+        fun firstUsable(language: String?) = sources.indexOfFirst { candidate ->
+            candidate.url !in failedUrls && (language == null || candidate.speaks(language))
+        }
+
+        val settle = launch {
+            delay(LANGUAGE_WAIT_MS)
+            snapshotFlow { sources }.first { it.isNotEmpty() }
+            if (index < 0) index = firstUsable(null)
+        }
+        deps.core.playback.stream(
+            args.id.toString(),
+            args.season,
+            args.episode,
+            forceRefresh = resolveAttempt > 0,
+            absoluteEpisode = args.absoluteEpisode,
+            episodeTitle = args.episodeTitle,
+        ).flowOn(Dispatchers.IO).catch {
+            AppLog.w("playback", "Play resolution failed for ${args.id} S${args.season} E${args.episode}", it)
+            error = it.message
+        }.collect { response ->
+            error = response.error
+            val playing = sources.getOrNull(index)
+            val next = response.sources
+            sources = if (playing == null || next.any { it.url == playing.url }) next else listOf(playing) + next
+            index = if (playing != null) sources.indexOfFirst { it.url == playing.url } else firstUsable(preferred)
+        }
+        settle.cancel()
+        if (index < 0) index = firstUsable(null)
+        failed = index < 0
+        resolving = false
+        status = if (failed) (error ?: if (sources.isEmpty()) "No playable source." else "All sources failed.") else ""
+    }
+
+    val onSourceFailed: (String?) -> Unit = fail@{ reason ->
+        val failing = source ?: return@fail
+        playerError = reason
+        val active = session
+        val resumeAt = active?.positionMs?.takeIf { it > 0 } ?: resumeFrom
+        val preferred = deps.progress.audioPreference(args.id)
+        val currentLanguage = preferred
+            ?: active?.audioTracks?.firstOrNull { it.id == active.activeAudioId }?.label
+        failedUrls = failedUrls + failing.url
+        val usable = sources.indices.filter { sources[it].url !in failedUrls }
+        val sameLanguage = usable.firstOrNull { currentLanguage != null && sources[it].speaks(currentLanguage) }
+        resumeFrom = resumeAt
+        when {
+            sameLanguage != null -> index = sameLanguage
+            resolving -> index = -1
+            !refreshedOnce && currentLanguage != null -> {
+                refreshedOnce = true
+                failedUrls = emptySet()
+                index = -1
+                resolveAttempt += 1
             }
-            if (fresh != null && fresh.sources.isNotEmpty()) {
-                val oldLanguages = sources.flatMap { it.languages }.toSet()
-                val newLanguages = fresh.sources.flatMap { it.languages }.toSet()
-                if (newLanguages.size > oldLanguages.size && newLanguages.containsAll(oldLanguages)) {
-                    val position = session?.positionMs ?: resumeFrom
-                    val preferred = deps.progress.audioPreference(args.id) ?: deps.progress.defaultAudioLanguage()
-                    val targetIndex = fresh.sources.indexOfFirst { source ->
-                        source.languages.any { it.equals(preferred, ignoreCase = true) }
-                    }
-                    resumeFrom = position
-                    sources = fresh.sources
-                    index = if (targetIndex >= 0) targetIndex else index.coerceIn(0, fresh.sources.lastIndex)
-                }
+            usable.isNotEmpty() -> index = usable.first()
+            else -> {
+                failed = true
+                status = "All sources failed."
             }
         }
+    }
+
+    LaunchedEffect(source?.url) {
+        if (source == null) return@LaunchedEffect
+        delay(START_TIMEOUT_MS)
+        val started = session?.let { !it.buffering || it.positionMs > 0 } == true
+        if (!started && sources.any { it.url !in failedUrls && it.url != source.url }) onSourceFailed("The stream did not start.")
     }
 
     LaunchedEffect(session?.audioTracks, sources, index) {
@@ -319,9 +347,8 @@ internal fun PlayerOverlay(
             if (current.activeAudioId != track.id) current.selectAudio(track.id)
             return@LaunchedEffect
         }
-        val targetIndex = sources.indexOfFirst { playSource ->
-            playSource.languages.any { it.equals(preferred, ignoreCase = true) }
-        }
+        if (source?.speaks(preferred) == true) return@LaunchedEffect
+        val targetIndex = sources.indexOfFirst { it.url !in failedUrls && it.speaks(preferred) }
         if (targetIndex >= 0 && targetIndex != index) {
             resumeFrom = current.positionMs
             index = targetIndex
@@ -338,25 +365,19 @@ internal fun PlayerOverlay(
         }
         if (seeded.isNotEmpty()) probedResolutions = probedResolutions + seeded
 
-        val missing = sources.map { it.url }.distinct()
-            .filter { it !in probedResolutions && it !in seeded }
-        if (missing.isEmpty()) return@LaunchedEffect
-        val results = coroutineScope {
-            missing.map { url ->
-                async {
-                    url to runCatching { deps.player.probeResolutions(url) }
+        snapshotFlow { session?.let { !it.buffering && it.positionMs > 0 } == true }.first { it }
+        val missing = sources.map { it.url }.distinct().filter { it !in probedResolutions }
+        coroutineScope {
+            missing.forEach { url ->
+                launch {
+                    val found = runCatching { deps.player.probeResolutions(url) }
                         .onFailure { AppLog.w("player", "Resolution probe failed", it) }
                         .getOrDefault(emptyList())
+                    probedResolutions = probedResolutions + (url to found)
+                    withContext(Dispatchers.IO) {
+                        deps.core.playback.storeResolutions(url, found.map { StreamResolution(it.id, it.label) })
+                    }
                 }
-            }.awaitAll()
-        }
-        probedResolutions = probedResolutions + results
-        withContext(Dispatchers.IO) {
-            results.forEach { (url, resolutions) ->
-                deps.core.playback.storeResolutions(
-                    url,
-                    resolutions.map { StreamResolution(it.id, it.label) },
-                )
             }
         }
     }
@@ -507,6 +528,8 @@ internal fun PlayerOverlay(
                             failed = false
                             resolving = true
                             refreshedOnce = false
+                            failedUrls = emptySet()
+                            index = -1
                             status = ""
                             resolveAttempt += 1
                         },
@@ -527,9 +550,13 @@ internal fun PlayerOverlay(
                 Modifier.fillMaxSize()
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
+                            var last = 0L
                             while (true) {
-                                awaitPointerEvent(PointerEventPass.Initial)
-                                poke += 1
+                                val now = awaitPointerEvent(PointerEventPass.Initial).changes.first().uptimeMillis
+                                if (now - last >= 250 || !controlsVisible) {
+                                    last = now
+                                    poke += 1
+                                }
                             }
                         }
                     }
@@ -559,41 +586,7 @@ internal fun PlayerOverlay(
                         deps.progress.save(args.id, args.season, args.episode, pos, dur)
                         recordRecent(pos, dur)
                     },
-                    onError = { reason ->
-                        playerError = reason
-                        val active = session
-                        val resumeAt = active?.positionMs ?: resumeFrom
-                        val preferred = deps.progress.audioPreference(args.id)
-                        val currentLanguage = preferred
-                            ?: active?.audioTracks?.firstOrNull { it.id == active.activeAudioId }?.label
-                        val candidates = ((index + 1) until sources.size).toList()
-                        val sameLanguage = candidates.firstOrNull { candidate ->
-                            currentLanguage != null && sources[candidate].languages.any {
-                                it.equals(currentLanguage, ignoreCase = true)
-                            }
-                        }
-                        val anyLanguage = candidates.firstOrNull()
-                        when {
-                            sameLanguage != null -> {
-                                index = sameLanguage
-                                resumeFrom = resumeAt
-                            }
-                            !refreshedOnce && currentLanguage != null -> {
-                                refreshedOnce = true
-                                resumeFrom = resumeAt
-                                resolveAttempt += 1
-                                failed = false
-                            }
-                            anyLanguage != null -> {
-                                index = anyLanguage
-                                resumeFrom = resumeAt
-                            }
-                            else -> {
-                                failed = true
-                                status = "All sources failed."
-                            }
-                        }
-                    },
+                    onError = onSourceFailed,
                     onSession = { newSession ->
                         if (newSession != null) {
                             session = newSession
@@ -703,19 +696,22 @@ internal fun PlayerOverlay(
                     }
                 }
 
-                val caption = if (subtitlesOn) {
-                    val position = session?.positionMs ?: 0L
-                    cues.firstOrNull { position >= it.startMs && position < it.endMs }?.text
-                } else null
+                val caption by remember(args) {
+                    derivedStateOf {
+                        val position = session?.positionMs ?: 0L
+                        if (subtitlesOn) cues.firstOrNull { position >= it.startMs && position < it.endMs }?.text else null
+                    }
+                }
                 val captionLift by animateDpAsState(if (controlsShown) 116.dp else 40.dp)
-                if (caption != null && !inPictureInPicture) {
+                val captionText = caption
+                if (captionText != null && !inPictureInPicture) {
                     val scale = when (preferences.subtitleSize) {
                         0 -> 0.8f
                         2 -> 1.25f
                         else -> 1f
                     } * if (LocalWide.current) 1.3f else 1f
                     Text(
-                        caption,
+                        captionText,
                         color = Color.White,
                         textAlign = TextAlign.Center,
                         style = type.titleMedium.copy(
