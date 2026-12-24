@@ -28,6 +28,7 @@ android {
     }
 
     sourceSets["main"].kotlin.srcDir("../ui/src")
+    sourceSets["main"].res.srcDir("../ui/res")
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -30,6 +30,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -52,6 +55,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import androidx.activity.compose.BackHandler
 import androidx.core.content.FileProvider
 import dev.anime.ui.App
@@ -181,12 +185,20 @@ private fun androidDeps(activity: MainActivity, updateChecker: AndroidUpdateChec
     recents = FileRecentsStore(java.io.File(activity.filesDir, "recents.json")),
     appVersion = BuildConfig.VERSION_NAME,
     updateChecker = updateChecker,
+    fontFamily = Inter,
     clearCache = {
         CacheManager.clear(java.io.File(activity.filesDir, "anime-cache"))
     },
     cacheBytes = {
         CacheManager.size(java.io.File(activity.filesDir, "anime-cache"))
     },
+)
+
+private val Inter = FontFamily(
+    Font(R.font.inter_regular, FontWeight.Normal),
+    Font(R.font.inter_medium, FontWeight.Medium),
+    Font(R.font.inter_semibold, FontWeight.SemiBold),
+    Font(R.font.inter_bold, FontWeight.Bold),
 )
 
 private object AndroidBackHost : BackHost {
@@ -199,7 +211,12 @@ private object AndroidBackHost : BackHost {
 private object AndroidImages : ImageHost {
     @Composable
     override fun Image(url: String?, modifier: Modifier, contentScale: ContentScale) {
-        AsyncImage(model = url, contentDescription = null, modifier = modifier, contentScale = contentScale)
+        AsyncImage(
+            model = ImageRequest.Builder(LocalContext.current).data(url).crossfade(true).build(),
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = contentScale,
+        )
     }
 }
 

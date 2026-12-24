@@ -13,6 +13,7 @@ plugins {
 }
 
 sourceSets["main"].kotlin.srcDir("../ui/src")
+sourceSets["main"].resources.srcDir("../ui/res")
 
 kotlin {
     compilerOptions {

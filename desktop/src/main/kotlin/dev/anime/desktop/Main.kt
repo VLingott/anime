@@ -1,6 +1,9 @@
 package dev.anime.desktop
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.background
 import androidx.compose.runtime.Composable
@@ -15,12 +18,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.rememberWindowState
@@ -37,6 +45,7 @@ import dev.anime.source.SourceContext
 import dev.anime.source.TvmazeEpisodesSource
 import dev.anime.source.buildHttpClient
 import dev.anime.ui.App
+import dev.anime.ui.AppIcons
 import dev.anime.ui.CoreHandles
 import dev.anime.model.SubtitleTrack
 import dev.anime.ui.Deps
@@ -194,10 +203,17 @@ private object DesktopImages : ImageHost {
             }?.also { cache.put(url, it) }
         }
         val bmp = bitmap
-        if (bmp == null) {
-            androidx.compose.foundation.layout.Box(modifier.background(Color(0xFF151515)))
-        } else {
-            Image(bitmap = bmp, contentDescription = null, modifier = modifier, contentScale = contentScale)
+        val reveal by animateFloatAsState(if (bmp == null) 0f else 1f, tween(220))
+        Box(modifier) {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = reveal },
+                    contentScale = contentScale,
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
         }
     }
 }
@@ -209,6 +225,8 @@ private class DesktopPlayerHost(
     private val onFullscreen: (Boolean) -> Unit,
 ) : PlayerHost {
     override val pictureInPicture = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    override val supportsFullscreen = true
 
     override fun onScreenShown() = Unit
     override fun onScreenHidden() = Unit
@@ -321,16 +339,17 @@ private class DesktopPlayerHost(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
                 )
-            } else {
-                androidx.compose.material3.Text(
-                    failure ?: "Loading stream…",
-                    color = Color(0xFF9B9B96),
-                    fontSize = 12.sp,
-                )
             }
         }
     }
 }
+
+private val Inter = FontFamily(
+    Font("font/inter_regular.ttf", FontWeight.Normal),
+    Font("font/inter_medium.ttf", FontWeight.Medium),
+    Font("font/inter_semibold.ttf", FontWeight.SemiBold),
+    Font("font/inter_bold.ttf", FontWeight.Bold),
+)
 
 private const val UPDATE_REPO = "VLingott/anime"
 
@@ -546,6 +565,7 @@ fun main() {
                 progress = DesktopProgress,
                 appVersion = appVersion,
                 updateChecker = updateChecker,
+                fontFamily = Inter,
                 clearCache = { CacheManager.clear(Core.cacheDir) },
                 cacheBytes = { CacheManager.size(Core.cacheDir) },
                 openUrl = { url ->
@@ -563,8 +583,13 @@ fun main() {
         Window(
             onCloseRequest = ::exitApplication,
             title = "Anime",
+            icon = rememberVectorPainter(AppIcons.Mark),
             state = windowState,
         ) {
+            LaunchedEffect(window) {
+                window.background = java.awt.Color.BLACK
+                window.minimumSize = java.awt.Dimension(400, 560)
+            }
             DisposableEffect(window) {
                 val listener = object : java.awt.event.WindowAdapter() {
                     override fun windowGainedFocus(e: java.awt.event.WindowEvent?) {
