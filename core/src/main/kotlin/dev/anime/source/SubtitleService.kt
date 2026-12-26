@@ -193,13 +193,13 @@ class SubtitleService(cacheDir: File? = null) {
         ?.trim()
         ?.ifEmpty { null }
 
-    internal companion object {
+    companion object {
         private const val BASE = "https://opensubtitles-v3.strem.io"
         internal val ID_TYPES = setOf("movie", "feature", "tvSeries", "tvMiniSeries", "tvMovie")
         private val UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-        fun languageCode(language: String): String = when (language.lowercase()) {
+        internal fun languageCode(language: String): String = when (language.lowercase()) {
             "german" -> "ger"
             "japanese" -> "jpn"
             "english" -> "eng"
@@ -208,10 +208,10 @@ class SubtitleService(cacheDir: File? = null) {
             else -> "eng"
         }
 
-        fun languageName(code: String?): String = when (code) {
-            "eng" -> "English"
-            "ger", "deu" -> "German"
-            "jpn" -> "Japanese"
+        fun languageName(code: String?): String = when (code?.lowercase()?.substringBefore('-')) {
+            "en", "eng" -> "English"
+            "de", "ger", "deu" -> "German"
+            "ja", "jpn" -> "Japanese"
             "spa" -> "Spanish"
             "fre", "fra" -> "French"
             "por", "pob" -> "Portuguese"
@@ -229,15 +229,17 @@ class SubtitleService(cacheDir: File? = null) {
     }
 }
 
-/** SRT/WebVTT parsing for overlay rendering. */
 object SubtitleParser {
     private val time = Regex("""(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})""")
     private val tag = Regex("<[^>]+>")
     private val assTag = Regex("""\{\\[^}]*\}""")
 
     fun parse(text: String): List<dev.anime.model.SubtitleCue> {
-        val blocks = text.replace("\r\n", "\n").replace('\r', '\n')
-            .split(Regex("\n\\s*\n"))
+        val normalized = text.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
+        if (normalized.lineSequence().any { it.trim().equals("[Events]", ignoreCase = true) }) {
+            return parseAss(normalized)
+        }
+        val blocks = normalized.split(Regex("\n\\s*\n"))
         val cues = ArrayList<dev.anime.model.SubtitleCue>(blocks.size)
         for (block in blocks) {
             val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -256,6 +258,34 @@ object SubtitleParser {
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
+                .trim()
+            if (body.isEmpty()) continue
+            cues += dev.anime.model.SubtitleCue(start, end, body.take(600))
+            if (cues.size >= 8_000) break
+        }
+        return cues
+    }
+
+    private fun parseAss(text: String): List<dev.anime.model.SubtitleCue> {
+        var columns = emptyList<String>()
+        var events = false
+        val cues = ArrayList<dev.anime.model.SubtitleCue>()
+        for (line in text.lineSequence().map { it.trim() }) {
+            if (line.startsWith('[')) events = line.equals("[Events]", ignoreCase = true)
+            if (!events) continue
+            if (line.startsWith("Format:", ignoreCase = true)) {
+                columns = line.substringAfter(':').split(',').map { it.trim().lowercase() }
+                continue
+            }
+            if (columns.lastOrNull() != "text" || !line.startsWith("Dialogue:", ignoreCase = true)) continue
+            val fields = line.substringAfter(':').split(',', limit = columns.size)
+            val start = parseTime(fields.getOrNull(columns.indexOf("start"))) ?: continue
+            val end = parseTime(fields.getOrNull(columns.indexOf("end"))) ?: continue
+            if (end <= start) continue
+            val body = assTag.replace(fields.getOrNull(columns.lastIndex).orEmpty(), "")
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ")
                 .trim()
             if (body.isEmpty()) continue
             cues += dev.anime.model.SubtitleCue(start, end, body.take(600))

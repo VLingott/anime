@@ -30,9 +30,12 @@ internal object AniWorldParser {
 
     fun episodeTitles(html: String): EpisodeTitles {
         val doc = Jsoup.parse(html)
+        val numberedTitle = doc.select("h2").firstNotNullOfOrNull {
+            Regex("""^S\d+E\d+:\s*(.+)$""").matchEntire(it.text())?.groupValues?.get(1)
+        }
         return EpisodeTitles(
             german = doc.selectFirst(".episode-title__main")?.text()
-                ?.let(::cleanEpisodeTitle),
+                ?.let(::cleanEpisodeTitle) ?: numberedTitle?.substringBeforeLast(" (")?.trim()?.takeIf { it.isNotEmpty() },
             english = doc.selectFirst(".episode-title__alt")?.text()
                 ?.let(::cleanEpisodeTitle),
         )

@@ -246,6 +246,8 @@ class HlsProxy(
             host == "shiora.top" || host.endsWith(".shiora.top") ||
             host == "imgnex.top" || host.endsWith(".imgnex.top") ||
             host == "mysubsplay.com" || host.endsWith(".mysubsplay.com") ||
+            host == "veloxcdn.team" || host.endsWith(".veloxcdn.team") ||
+            host == "nekotube.cc" || host.endsWith(".nekotube.cc") ||
             host == "emeralddrift.world" || host.endsWith(".emeralddrift.world")
     }
 

@@ -94,9 +94,9 @@ class PlaybackService(
     val health: ProviderHealth = ProviderHealth(),
 ) {
     private val hot = ConcurrentHashMap<String, CachedPlay>()
-    private val disk = cacheDir?.let { DiskCache(File(it, "play-v6"), PLAY_CACHE_BYTES) }
+    private val disk = cacheDir?.let { DiskCache(File(it, "play-v7"), PLAY_CACHE_BYTES) }
     private val resolutionDisk = cacheDir?.let { DiskCache(File(it, "resolutions"), 8L * 1024 * 1024) }
-    private val capabilityDisk = cacheDir?.let { DiskCache(File(it, "capabilities-v1"), 8L * 1024 * 1024) }
+    private val capabilityDisk = cacheDir?.let { DiskCache(File(it, "capabilities-v2"), 8L * 1024 * 1024) }
     private val cacheJson = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, StateFlow<Resolution>>()

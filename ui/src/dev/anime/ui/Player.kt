@@ -58,6 +58,7 @@ import dev.anime.model.PlaySource
 import dev.anime.model.StreamResolution
 import dev.anime.model.SubtitleCue
 import dev.anime.model.SubtitleTrack
+import dev.anime.source.SubtitleService
 import dev.anime.store.RecentSeries
 import dev.anime.util.AppLog
 import dev.anime.util.nextEpisode
@@ -159,18 +160,36 @@ internal fun PlayerOverlay(
         }
     }
 
-    var onlineTracks by remember(args) { mutableStateOf<List<SubtitleTrack>>(emptyList()) }
+    var subtitleLang by remember { mutableStateOf(deps.progress.subtitleLanguage()) }
+    var onlineTracks by remember(args, source?.url, subtitleLang) { mutableStateOf<List<SubtitleTrack>>(emptyList()) }
     val externalTracks = remember(source?.url, source?.subtitles, onlineTracks) {
         ((source?.subtitles ?: emptyList()) + onlineTracks).distinctBy { it.url }
     }
     var subtitlesOn by remember(args.id) {
         mutableStateOf(deps.progress.subtitlesEnabled(args.id) ?: true)
     }
-    var subtitleLang by remember { mutableStateOf(deps.progress.subtitleLanguage()) }
-    var subtitleFetching by remember(args) { mutableStateOf(false) }
-    var activeExternalUrl by remember(args) { mutableStateOf<String?>(null) }
-    var preferExternal by remember(args) { mutableStateOf(false) }
-    var cues by remember(args) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var subtitleFetching by remember(args, source?.url, subtitleLang) { mutableStateOf(false) }
+    var subtitleSelection by remember(args, source?.url) { mutableStateOf<String?>(null) }
+    val nativeTracks = session?.subtitleTracks.orEmpty()
+    val preferredNative = nativeTracks.firstOrNull { it.label.equals(subtitleLang, ignoreCase = true) }
+    val preferredExternal = externalTracks.firstOrNull {
+        it.label.equals(subtitleLang, ignoreCase = true) ||
+            SubtitleService.languageName(it.language).equals(subtitleLang, ignoreCase = true)
+    }
+    val selectedNative = nativeTracks.firstOrNull { it.id == subtitleSelection } ?: preferredNative
+    val selectedExternal = externalTracks.firstOrNull { "ext:" + it.url == subtitleSelection }
+    val activeExternalUrl = if (subtitlesOn) {
+        selectedExternal?.url ?: if (selectedNative == null) {
+            val fallback = if (nativeTracks.isEmpty()) {
+                externalTracks.firstOrNull { it.default } ?: externalTracks.firstOrNull()
+            } else null
+            (preferredExternal ?: fallback)?.url
+        } else null
+    } else null
+    val activeNativeId = if (subtitlesOn && activeExternalUrl == null) {
+        (selectedNative ?: nativeTracks.firstOrNull { it.selected } ?: nativeTracks.firstOrNull())?.id
+    } else null
+    var cues by remember(args, source?.url, activeExternalUrl) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var upNextSeconds by remember(args) { mutableStateOf<Int?>(null) }
     var upNextDismissed by remember(args) { mutableStateOf(false) }
     LaunchedEffect(session?.ended) {
@@ -520,35 +539,14 @@ internal fun PlayerOverlay(
             subtitleFetching = false
         }
 
-        // Native (manifest) tracks win; otherwise use the external overlay.
-        LaunchedEffect(subtitlesOn, session?.subtitleTracks) {
+        LaunchedEffect(session, activeNativeId, session?.activeSubtitleId) {
             val active = session ?: return@LaunchedEffect
-            if (!subtitlesOn) {
-                if (active.activeSubtitleId != null) active.selectSubtitle("off")
-            } else if (active.activeSubtitleId == null && active.subtitleTracks.isNotEmpty()) {
-                active.selectSubtitle(active.subtitleTracks.first().id)
+            if (active.activeSubtitleId != activeNativeId) {
+                active.selectSubtitle(activeNativeId ?: "off")
             }
         }
-        LaunchedEffect(externalTracks, subtitlesOn, session?.subtitleTracks, preferExternal) {
-            val native = session?.subtitleTracks.orEmpty()
-            if (!subtitlesOn) {
-                cues = emptyList()
-                return@LaunchedEffect
-            }
-            val externalAllowed = native.isEmpty() || preferExternal
-            if (!externalAllowed) return@LaunchedEffect
-            if (activeExternalUrl == null && externalTracks.isNotEmpty()) {
-                val pick = externalTracks.firstOrNull { it.default } ?: externalTracks.first()
-                activeExternalUrl = pick.url
-                if (preferExternal && native.isNotEmpty()) session?.selectSubtitle("off")
-            }
-        }
-        LaunchedEffect(activeExternalUrl, subtitlesOn) {
-            val url = activeExternalUrl
-            if (!subtitlesOn || url == null) {
-                cues = emptyList()
-                return@LaunchedEffect
-            }
+        LaunchedEffect(args, source?.url, activeExternalUrl) {
+            val url = activeExternalUrl ?: return@LaunchedEffect
             cues = withContext(Dispatchers.IO) {
                 runCatching { deps.core.subtitles.fetchCues(url, deps.core.ctx) }
                     .onFailure { AppLog.w("subtitles", "Subtitle file parse failed", it) }
@@ -610,7 +608,7 @@ internal fun PlayerOverlay(
                     }
                     .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { session?.playPause() },
+                            onTap = { poke += 1 },
                             onDoubleTap = { offset ->
                                 val active = session ?: return@detectTapGestures
                                 val width = size.width.toFloat()
@@ -619,9 +617,8 @@ internal fun PlayerOverlay(
                                         active.seekTo((active.positionMs - 10_000).coerceAtLeast(0))
                                     offset.x > width * 2f / 3f ->
                                         active.seekTo(active.positionMs + 10_000)
-                                    else -> active.playPause()
                                 }
-                                controlsVisible = true
+                                poke += 1
                             },
                         )
                     },
@@ -670,9 +667,7 @@ internal fun PlayerOverlay(
                                 subtitleLanguage = subtitleLang,
                                 onSelectSubtitleLanguage = { language ->
                                     subtitleLang = language
-                                    preferExternal = true
-                                    activeExternalUrl = null
-                                    cues = emptyList()
+                                    subtitleSelection = null
                                     subtitlesOn = true
                                     deps.progress.saveSubtitlesEnabled(args.id, true)
                                     deps.progress.saveSubtitleLanguage(language)
@@ -718,21 +713,11 @@ internal fun PlayerOverlay(
                                     }
                                 },
                                 onSelectSubtitle = { id ->
-                                    if (id.startsWith("ext:")) {
-                                        preferExternal = true
-                                        activeExternalUrl = id.removePrefix("ext:")
-                                        cues = emptyList()
-                                        current.selectSubtitle("off")
-                                    } else if (id == "off") {
-                                        preferExternal = false
-                                        activeExternalUrl = null
-                                        cues = emptyList()
-                                        current.selectSubtitle("off")
+                                    if (id == "off") {
+                                        subtitlesOn = false
+                                        deps.progress.saveSubtitlesEnabled(args.id, false)
                                     } else {
-                                        preferExternal = false
-                                        activeExternalUrl = null
-                                        cues = emptyList()
-                                        current.selectSubtitle(id)
+                                        subtitleSelection = id
                                     }
                                 },
                                 fullscreen = fullscreen,
@@ -747,7 +732,7 @@ internal fun PlayerOverlay(
                     }
                 }
 
-                val caption by remember(args) {
+                val caption by remember(args, source.url, activeExternalUrl) {
                     derivedStateOf {
                         val position = session?.positionMs ?: 0L
                         if (subtitlesOn) cues.firstOrNull { position >= it.startMs && position < it.endMs }?.text else null

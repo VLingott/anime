@@ -2,16 +2,19 @@ package dev.anime.source.play
 
 import dev.anime.model.DetailResult
 import dev.anime.model.PlaySource
+import dev.anime.model.SubtitleTrack
 import dev.anime.source.SourceContext
 import dev.anime.store.arr
 import dev.anime.store.obj
 import dev.anime.store.str
 import dev.anime.util.AppLog
+import dev.anime.util.stripMovieMarkers
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import kotlinx.serialization.json.Json
+import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
@@ -44,11 +47,23 @@ class AniZoneProvider : PlaybackProvider {
         val show = showFor(detail, ctx) ?: return emptyList()
         val target = if (season > 1) absoluteEpisode ?: episode else episode
         val episodeSlug = episodeSlug(show, target, ctx) ?: target.toString()
-        val page = fetch("$base/anime/${show.slug}/$episodeSlug", ctx) ?: return emptyList()
-        val player = inlineJson(page, "vidstackPlayer(JSON.parse('") ?: return emptyList()
-        val src = runCatching {
-            Json.parseToJsonElement(player).obj()?.get("src")?.str()
-        }.getOrNull()?.takeIf { it.startsWith("http") } ?: return emptyList()
+        val pageUrl = "$base/anime/${show.slug}/$episodeSlug"
+        val page = fetch(pageUrl, ctx) ?: return emptyList()
+        val config = inlineJson(page, "vidstackPlayer(JSON.parse('") ?: return emptyList()
+        val player = runCatching { Json.parseToJsonElement(config).obj() }.getOrNull() ?: return emptyList()
+        val src = player["src"]?.str()?.takeIf { it.startsWith("http") } ?: return emptyList()
+        val subtitles = player["subtitles"].arr().orEmpty().mapNotNull { entry ->
+            val track = entry.obj() ?: return@mapNotNull null
+            val file = track["file"]?.str()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val trackUrl = runCatching { URI(pageUrl).resolve(file) }.getOrNull()
+                ?.takeIf { it.scheme in setOf("http", "https") && it.host != null } ?: return@mapNotNull null
+            SubtitleTrack(
+                url = trackUrl.toString(),
+                label = track["title"]?.str(),
+                language = track["language"]?.str(),
+                default = track["default"]?.str() == "true",
+            )
+        }
 
         return listOf(
             PlaySource(
@@ -57,11 +72,12 @@ class AniZoneProvider : PlaybackProvider {
                 kind = "hls",
                 url = "/api/hls/stream.m3u8?u=" + URLEncoder.encode(src, Charsets.UTF_8),
                 languages = listOf("Japanese"),
+                subtitles = subtitles,
             ),
         )
     }
 
-    private data class Show(val slug: String, val title: String, val titleEnglish: String?)
+    private data class Show(val slug: String, val title: String, val names: List<String>, val type: String?)
 
     private suspend fun showFor(detail: DetailResult, ctx: SourceContext): Show? {
         showCache[detail.id]?.let { return it }
@@ -71,11 +87,17 @@ class AniZoneProvider : PlaybackProvider {
             .distinctBy { it.lowercase() }
             .take(4)
         val wantedSeason = titles.map { AniWorldParser.titleSeason(it) }.maxOrNull() ?: 1
+        val movie = detail.format.equals("MOVIE", ignoreCase = true)
+        val movieYear = detail.seasonYear ?: detail.startDate?.take(4)?.toIntOrNull()
+        val matchingTitles = if (movie) titles.map(::movieTitle) else titles
 
         var best: Pair<Show, Int>? = null
         for (query in titles) {
             for (show in search(query, ctx)) {
-                val score = score(show, titles, wantedSeason)
+                if (detail.format != null && show.type != null && movie != show.type.equals("Movie", true)) continue
+                val listedYear = MOVIE_YEAR.find(show.title)?.groupValues?.get(1)?.toIntOrNull()
+                if (movie && movieYear != null && listedYear != null && movieYear != listedYear) continue
+                val score = score(show, matchingTitles, wantedSeason, movie)
                 if (score > 0 && (best == null || best.second < score)) best = show to score
             }
             if (best != null && best.second >= 100) break
@@ -92,11 +114,8 @@ class AniZoneProvider : PlaybackProvider {
                 if (item["is_unsafe"]?.str() == "true") return@mapNotNull null
                 val slug = item["slug"]?.str()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val title = item["main_title"]?.str()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-                Show(
-                    slug = slug,
-                    title = title,
-                    titleEnglish = item["title_list"]?.obj()?.get("1")?.str()?.takeIf { it.isNotEmpty() },
-                )
+                val names = (listOf(title) + item["title_list"].obj().orEmpty().values.mapNotNull { it.str() }).distinct()
+                Show(slug, title, names, item["type"]?.str())
             }
         }.onFailure { AppLog.w("anizone", "Search results unreadable for \"$query\"", it) }
             .getOrDefault(emptyList())
@@ -113,11 +132,10 @@ class AniZoneProvider : PlaybackProvider {
             ?: slugs.getOrNull(episode - 1)
     }
 
-    private fun score(show: Show, wanted: List<String>, wantedSeason: Int): Int {
-        val names = listOfNotNull(show.title, show.titleEnglish)
+    private fun score(show: Show, wanted: List<String>, wantedSeason: Int, movie: Boolean): Int {
         var best = 0
-        for (name in names) {
-            val candidate = normalize(name)
+        for (name in show.names) {
+            val candidate = normalize(if (movie) movieTitle(name) else name)
             for (title in wanted) {
                 val target = normalize(title)
                 if (candidate.isEmpty() || target.isEmpty()) continue
@@ -133,7 +151,7 @@ class AniZoneProvider : PlaybackProvider {
             }
         }
         if (best == 0) return 0
-        if (names.maxOf { AniWorldParser.titleSeason(it) } != wantedSeason) best -= 50
+        if (AniWorldParser.titleSeason(show.title) != wantedSeason) best -= 50
         return best
     }
 
@@ -177,10 +195,14 @@ class AniZoneProvider : PlaybackProvider {
         .getOrNull()
 
     private fun normalize(value: String): String =
-        value.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+        value.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+
+    private fun movieTitle(title: String): String =
+        stripMovieMarkers(title.replace(MOVIE_YEAR, ""))
 
     private companion object {
         const val BASE = "https://anizone.to"
+        val MOVIE_YEAR = Regex("""\s*\((\d{4})\)\s*$""")
         const val UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }

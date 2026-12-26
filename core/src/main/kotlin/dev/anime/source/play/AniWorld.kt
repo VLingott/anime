@@ -9,6 +9,7 @@ import dev.anime.store.arr
 import dev.anime.store.obj
 import dev.anime.store.str
 import dev.anime.util.AppLog
+import dev.anime.util.stripMovieMarkers
 import dev.anime.util.stripSeasonMarkers
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -53,25 +54,26 @@ open class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
     ): List<PlaySource> {
         if (episode < 1) return emptyList()
         val slug = slugFor(detail, ctx) ?: return emptyList()
+        val movie = detail.format.equals("MOVIE", ignoreCase = true)
         val offset = titleSeason(detail) - 1
         val pageSeasons = linkedSetOf<Int>().apply {
             add((season + offset).coerceAtLeast(1))
             add(season.coerceAtLeast(1))
         }.toList()
 
-        var hosters = mutableListOf<AniWorldParser.Hoster>()
-        var matchedHtml: String? = null
-        for (pageSeason in pageSeasons) {
+        var matchedHtml = if (movie) moviePage(detail, slug, ctx) else null
+        var hosters = matchedHtml?.let(AniWorldParser::parseHosters).orEmpty()
+        for (pageSeason in if (movie) emptyList() else pageSeasons) {
             val html = fetch("$base/$section/$slug/staffel-$pageSeason/episode-$episode", ctx) ?: continue
             val parsed = AniWorldParser.parseHosters(html)
             if (parsed.isNotEmpty()) {
-                hosters = parsed.toMutableList()
+                hosters = parsed
                 matchedHtml = html
                 break
             }
         }
 
-        if (hosters.isEmpty() && absoluteEpisode != null) {
+        if (hosters.isEmpty() && !movie && absoluteEpisode != null) {
             val mapped = mapAbsoluteEpisode(slug, absoluteEpisode, ctx)
             if (mapped != null) {
                 val html = fetch(
@@ -81,7 +83,7 @@ open class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
                 if (html != null) {
                     val parsed = AniWorldParser.parseHosters(html)
                     if (parsed.isNotEmpty()) {
-                        hosters = parsed.toMutableList()
+                        hosters = parsed
                         matchedHtml = html
                     }
                 }
@@ -184,13 +186,33 @@ open class AniWorldProvider(cacheDir: File? = null) : PlaybackProvider {
         return 1
     }
 
+    private suspend fun moviePage(detail: DetailResult, slug: String, ctx: SourceContext): String? {
+        val wanted = (listOfNotNull(detail.title?.english, detail.title?.romaji, detail.title?.native) + detail.synonyms)
+            .map { normalize(stripMovieMarkers(it)) }.filter { it.isNotBlank() }.toSet()
+        val seasonUrl = "$base/$section/$slug/staffel-0"
+        val movies = fetch(seasonUrl, ctx) ?: return null
+        for (number in AniWorldParser.episodeNumbers(movies, 0)) {
+            val page = fetch("$seasonUrl/episode-$number", ctx) ?: continue
+            val titles = AniWorldParser.episodeTitles(page)
+            if (listOfNotNull(titles.english, titles.german).any { normalize(stripMovieMarkers(it)) in wanted }) {
+                return page
+            }
+        }
+        return null
+    }
+
     private suspend fun slugFor(detail: DetailResult, ctx: SourceContext): String? {
         slugCache[detail.id]?.let { return it }
         var fallback: String? = null
         val baseTitles = (listOfNotNull(detail.title?.romaji, detail.title?.english, detail.title?.native) + detail.synonyms)
             .map { it.trim() }
             .filter { it.length >= 2 }
-        val titles = (baseTitles.take(3) + baseTitles.map { stripSeasonMarkers(it) })
+        val fallbackTitles = if (detail.format.equals("MOVIE", ignoreCase = true)) {
+            baseTitles.map(::stripMovieMarkers)
+        } else {
+            baseTitles.map(::stripSeasonMarkers)
+        }
+        val titles = (baseTitles.take(3) + fallbackTitles)
             .filter { it.length >= 2 }
             .distinctBy { it.lowercase() }
             .take(6)

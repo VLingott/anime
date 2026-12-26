@@ -57,21 +57,14 @@ open class AniKotoProvider : PlaybackProvider {
         val servers = servers(wanted, ctx)
         if (servers.isEmpty()) return emptyList()
 
-        for (type in listOf("sub", "dub")) {
-            val targets = servers
-                .filter { it.type == type }
-                .sortedBy { serverRank(it.name) }
-                .take(6)
-            if (targets.isEmpty()) continue
-
-            val sources = coroutineScope {
-                targets.map { server ->
-                    async(Dispatchers.IO) { resolveServer(server, type, ctx) }
-                }.awaitAll().filterNotNull()
-            }
-            if (sources.isNotEmpty()) return sources.distinctBy { it.url }.take(3)
+        val targets = listOf("sub", "dub").flatMap { type ->
+            servers.filter { it.type == type }.sortedBy { serverRank(it.name) }.take(6)
         }
-        return emptyList()
+        return coroutineScope {
+            targets.map { server ->
+                async(Dispatchers.IO) { resolveServer(server, server.type, ctx) }
+            }.awaitAll().filterNotNull().distinctBy { it.url }
+        }
     }
 
     protected data class Show(val title: String, val titleJp: String?, val url: String)
